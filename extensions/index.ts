@@ -25,7 +25,7 @@ import { adoptLegacyJob, appendEvent, claimIsAbandoned, claimIsForeign, readJob,
 import { decideContinuation } from "../src/continuation.js";
 import { loadConfig, type StudioConfig } from "../src/config.js";
 import { commitFiles, isProtectedBranch, liveDirtyPaths, repoFacts, verifyRemoteSha, pushAndVerify, canonicalRepo, type RepoFacts } from "../src/git.js";
-import { assessBlockerAdmission, applyBlock, applyCheckpoint, applyComplete, applyCompletionRefused, applyHandoffWait, applyMemory, applyReviewWait, applyReviewWaitRecovery, evaluateCompletion, startMission, type BlockerInput } from "../src/mission.js";
+import { assessBlockerAdmission, applyBlock, applyCheckpoint, applyComplete, applyCompletionRefused, applyHandoffWait, applyMemory, applyReviewWait, applyReviewWaitRecovery, evaluateCompletion, projectJobPhase, startMission, type BlockerInput } from "../src/mission.js";
 import { acknowledgeReview, importReviewComment, listPendingReviews, readPullRequest, readReviewDelivery } from "../src/review.js";
 import { fetchIssueComments } from "../src/inbox.js";
 import { applyWake } from "../src/mission.js";
@@ -1773,8 +1773,10 @@ export function registerStudio(pi: PiApi): void {
       const passed = job.evidence.checks.filter((c) => c.status === "pass").length;
       const inbox = job.status === "WAITING_REVIEW" && rt.location.workerId ? listPendingReviews(rt.location) : [];
       const parkedHistory = listJobSnapshots(rt.location).filter((p) => p.job_id !== job.job_id);
+      const projection = projectJobPhase(job);
       const lines = [
         renderMissionBrief(job),
+        `phase: ${projection.phase} · waiting on ${projection.actor} · rev ${projection.revision} · latest evidence: ${projection.latest_evidence}${projection.gate_id ? ` · gate ${projection.gate_id.slice(0, 8)} (${projection.dependency_key})` : ""}`,
         `supervising: ${!detachedMissionRefusal(rt, ctx, "render") ? "this session's current mission" : "NOT this session's mission (parked; do not continue it from here)"}`,
         `ledger: ${rt.location.dir} (${rt.location.source})`,
         ...(parkedHistory.length ? [`parked history: ${parkedHistory.map((p) => `${p.job_id} (${p.status})`).join(", ")}`] : []),

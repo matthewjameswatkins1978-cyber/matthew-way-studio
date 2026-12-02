@@ -5,7 +5,7 @@
  * and the whole state machine is testable without a running agent.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   SCHEMA_VERSION,
   applyTransition,
@@ -33,6 +33,94 @@ export interface BlockerInput {
 export function blockerSignature(input: BlockerInput): string {
   const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 200);
   return `${input.kind}::${norm(input.exact_human_need)}::${norm(input.resume_condition)}`;
+}
+
+/**
+ * Digest of the MATERIAL evidence only. Prose, timestamps and lifecycle status
+ * are excluded deliberately: a gate reopens when something the repository can
+ * verify changed, not when the agent reworded its own summary.
+ */
+export function evidenceDigest(job: JobState): string {
+  const checks = job.evidence.checks
+    .map((c) => `${c.name}:${c.status}:${(c.accepts ?? []).join(",")}:@${c.rev ?? ""}`)
+    .sort()
+    .join(";");
+  const material = [
+    job.repo.current_sha.toLowerCase(),
+    checks,
+    job.evidence.commits.map((c) => c.toLowerCase()).join(","),
+    job.evidence.pushed_shas.map((c) => c.toLowerCase()).join(","),
+    job.evidence.artifacts.join(","),
+  ].join("|");
+  return createHash("sha256").update(material).digest("hex");
+}
+
+/** Stable gate identity: same job + attempt + dependency + revision => same gate. */
+export function reviewGateId(job: JobState, dependencyKey: string, headSha: string): string {
+  return createHash("sha256")
+    .update(`${job.job_id}|${job.progress.attempts}|${dependencyKey}|${headSha.toLowerCase()}|${job.repo.branch}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/** 1-based acceptance items covered by a passing check, by the gate's own rule. */
+export function coveredAcceptance(job: JobState): Set<number> {
+  const covered = new Set<number>();
+  for (const check of job.evidence.checks) {
+    if (check.status !== "pass") continue;
+    for (const index of check.accepts ?? []) covered.add(index);
+  }
+  return covered;
+}
+
+export type JobPhase = "working" | "awaiting-owner" | "review-ready" | "ready-to-release" | "complete" | "partial" | "failed";
+
+export interface JobProjection {
+  phase: JobPhase;
+  /** Who the mission is actually waiting on right now. */
+  actor: string;
+  revision: string;
+  latest_evidence: string;
+  next_action: string;
+  gate_id?: string;
+  dependency_key?: string;
+}
+
+/**
+ * Explicit current-phase projection. "Review ready" and "ready to release" are
+ * different states with different actors: a reviewer decides, a release
+ * operator acts on an already-approved revision. Merging them was how a parked
+ * reviewer and a pending release looked identical.
+ */
+export function projectJobPhase(job: JobState): JobProjection {
+  const revision = job.repo.current_sha ? job.repo.current_sha.slice(0, 10) : "unknown";
+  const passed = job.evidence.checks.filter((c) => c.status === "pass");
+  const last = passed[passed.length - 1];
+  const latest_evidence = last ? `${last.name}${last.detail ? ` (${last.detail})` : ""}` : "none recorded";
+  const base = { revision, latest_evidence, next_action: job.progress.next_action };
+
+  if (job.status === "COMPLETE") return { phase: "complete", actor: "none", ...base };
+  if (job.status === "PARTIAL") return { phase: "partial", actor: "none", ...base };
+  if (job.status === "FAILED") return { phase: "failed", actor: "none", ...base };
+  if (job.status === "NEEDS_HUMAN") {
+    return { phase: "awaiting-owner", actor: "human", ...base };
+  }
+  if (job.status === "WAITING_REVIEW" && job.review_wait) {
+    const covered = coveredAcceptance(job);
+    const allCovered = job.acceptance.length > 0 && job.acceptance.every((_, i) => covered.has(i + 1));
+    const readyToRelease = job.review_wait.requested_review === "approval" && allCovered;
+    return {
+      phase: readyToRelease ? "ready-to-release" : "review-ready",
+      actor: readyToRelease ? "release operator" : `reviewer ${job.review_wait.worker_session_id}`,
+      gate_id: job.review_gate?.gate_id,
+      dependency_key: job.review_gate?.dependency_key ?? "review",
+      ...base,
+    };
+  }
+  if (job.status === "WAITING_HANDOFF" && job.handoff_wait) {
+    return { phase: "review-ready", actor: `handoff peer ${job.handoff_wait.role}`, ...base };
+  }
+  return { phase: "working", actor: "pi", ...base };
 }
 
 const DIRECT_HUMAN_KINDS = new Set<BlockerKind>([
@@ -131,14 +219,44 @@ export interface ReviewWaitInput {
   head_sha: string;
   worker_session_id: string;
   requested_review: "general" | "approval" | "correction";
+  /** What this gate waits on. Defaults to "review". */
+  dependency_key?: string;
+  /** Evidence that must exist before the gate can pass. */
+  required_evidence?: string[];
   requested_at?: string;
 }
 
 /** Enter a durable reviewer wait only when every identity matches this job. */
 export function applyReviewWait(job: JobState, input: ReviewWaitInput): JobState {
+  const dependency_key = (input.dependency_key ?? "").trim() || "review";
+  const required_evidence = [...new Set((input.required_evidence ?? []).map((e) => e.trim()).filter((e) => e.length > 0))];
+  const digest = evidenceDigest(job);
+  const gateId = reviewGateId(job, dependency_key, input.head_sha);
   if (job.status === "WAITING_REVIEW") {
     const current = job.review_wait;
-    if (current && current.repository === input.repository && current.pull_request === input.pull_request && current.head_sha.toLowerCase() === input.head_sha.toLowerCase() && current.worker_session_id === input.worker_session_id) return job;
+    const sameTarget =
+      current !== undefined &&
+      current.repository === input.repository &&
+      current.pull_request === input.pull_request &&
+      current.head_sha.toLowerCase() === input.head_sha.toLowerCase() &&
+      current.worker_session_id === input.worker_session_id;
+    if (sameTarget) {
+      const existing = job.review_gate;
+      // Legacy wait with no gate: adopt the identity instead of failing.
+      if (!existing) {
+        return {
+          ...job,
+          review_gate: { gate_id: gateId, dependency_key, required_evidence, evidence_digest: digest, entered_at: current.requested_at },
+          updated_at: new Date().toISOString(),
+        };
+      }
+      // Same gate, same material evidence: deduped. Nothing is re-sent or re-recorded.
+      if (existing.gate_id === gateId && existing.evidence_digest === digest) return job;
+      // Same gate, new material evidence: record it so identical replays dedupe.
+      if (existing.gate_id === gateId) {
+        return { ...job, review_gate: { ...existing, evidence_digest: digest, required_evidence }, updated_at: new Date().toISOString() };
+      }
+    }
     throw new Error("a different reviewer wait is already active for this mission");
   }
   if (job.status !== "WORKING") throw new Error(`cannot wait for review while mission is ${job.status}`);
@@ -151,8 +269,9 @@ export function applyReviewWait(job: JobState, input: ReviewWaitInput): JobState
     ...transitioned,
     status: "WAITING_REVIEW",
     review_wait: { ...input, job_id: job.job_id, requested_at: now },
+    review_gate: { gate_id: gateId, dependency_key, required_evidence, evidence_digest: digest, entered_at: now },
     blocker: undefined,
-    continuation: { ...job.continuation, allowed: false, reason: "waiting for reviewer decision" },
+    continuation: { ...job.continuation, allowed: false, reason: `waiting for gate ${dependency_key}` },
     updated_at: now,
   };
 }
@@ -255,6 +374,38 @@ export function applyReviewWaitRecovery(
     ...resumed,
     continuation: { ...job.continuation, allowed: true, runs: 0, unchanged_streak: 0, error_streak: 0, reason: "human review-wait recovery; not reviewer approval" },
     progress: { ...job.progress, next_action: input.reason.trim().slice(0, 300) },
+    updated_at: now,
+  };
+}
+
+/**
+ * Reassign an open review gate to a different reviewer session when the
+ * assigned one is unavailable. This is NOT an approval and does not close the
+ * gate: status stays WAITING_REVIEW, the evidence digest is unchanged, and the
+ * previous reviewer is preserved for provenance. Reassigning to the same
+ * reviewer is a no-op, so a retried reconciliation cannot thrash the record.
+ */
+export function applyReviewerReassignment(
+  job: JobState,
+  input: { worker_session_id: string; reason: string; now?: string },
+): JobState {
+  if (job.status !== "WAITING_REVIEW" || !job.review_wait) throw new Error("no active review gate to reassign");
+  const to = input.worker_session_id.trim();
+  if (!to) throw new Error("reassignment needs the replacement reviewer session id");
+  if (!input.reason.trim()) throw new Error("reassignment needs a recorded reason");
+  if (to === job.review_wait.worker_session_id) return job;
+  const now = input.now ?? new Date().toISOString();
+  return {
+    ...job,
+    review_wait: { ...job.review_wait, worker_session_id: to },
+    progress: {
+      ...job.progress,
+      reconciliations: [
+        ...job.progress.reconciliations,
+        { at: now, note: `reviewer reassigned from ${job.review_wait.worker_session_id} to ${to}: ${input.reason.trim()}` },
+      ].slice(-20),
+    },
+    continuation: { ...job.continuation, allowed: false, reason: `waiting for reviewer ${to}` },
     updated_at: now,
   };
 }
@@ -389,6 +540,25 @@ export function applyCheckpoint(job: JobState, input: CheckpointInput, opts: { r
   } else if (terminalStatus(job.status)) {
     // Recording evidence against a closed mission is allowed; reopening is not.
     next.continuation = { ...next.continuation, allowed: false };
+  } else if (job.status === "WAITING_REVIEW" && job.review_gate) {
+    // WRJI-001: a reviewer wait is a gate, not a terminal state. New MATERIAL
+    // evidence reopens only this gate, carrying every unaffected check forward;
+    // identical evidence is deduped and prose never reopens anything.
+    const digest = evidenceDigest(next);
+    if (digest !== job.review_gate.evidence_digest) {
+      const reopened = applyTransition(job, "WORKING");
+      next.status = reopened.status;
+      next.review_gate = { ...job.review_gate, evidence_digest: digest };
+      next.continuation = {
+        ...next.continuation,
+        runs: 0,
+        unchanged_streak: 0,
+        error_streak: 0,
+        allowed: true,
+        reason: `material evidence reopened gate ${job.review_gate.dependency_key} (${job.review_gate.gate_id.slice(0, 8)})`,
+      };
+      next.progress = { ...next.progress, next_action: `re-enter the ${job.review_gate.dependency_key} gate with the new evidence` };
+    }
   }
   return next;
 }

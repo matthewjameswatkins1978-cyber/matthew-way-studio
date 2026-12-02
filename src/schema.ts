@@ -153,6 +153,23 @@ export interface ReviewWaitTarget {
   requested_at: string;
 }
 /**
+ * WRJI-001 gate identity. A reviewer wait is a gate on a named dependency, not
+ * a terminal state and not an approval: it records exactly what evidence the
+ * wait was opened against so duplicate evidence is deduped and only new
+ * material evidence reopens the gate.
+ */
+export interface ReviewGate {
+  /** Stable job + attempt + dependency + revision identity. */
+  gate_id: string;
+  /** What this gate actually waits on, e.g. "review" or "release-approval". */
+  dependency_key: string;
+  /** Evidence that must exist before the gate can pass. */
+  required_evidence: string[];
+  /** Digest of the material evidence recorded when the gate opened. */
+  evidence_digest: string;
+  entered_at: string;
+}
+/**
  * Durable handoff-wait target for WAITING_HANDOFF (peer handoffs, not reviews).
  *
  * Mirrors ReviewWaitTarget discipline: exact run/worker/branch/head identity so a
@@ -187,6 +204,8 @@ export interface JobState extends JobContract {
   memory: JobMemory;
   blocker?: JobBlocker;
   review_wait?: ReviewWaitTarget;
+  /** Present while a reviewer gate is open; kept after reopen for provenance. */
+  review_gate?: ReviewGate;
   handoff_wait?: HandoffWaitTarget;
   human_dogfood: JobDogfood;
   continuation: JobContinuation;
@@ -306,6 +325,21 @@ function normalizeHandoffWait(value: unknown): HandoffWaitTarget | undefined {
   }
   return target;
 }
+/** Accept a stored gate blob or reject it; a gate without identity is not a gate. */
+function normalizeReviewGate(value: unknown): ReviewGate | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null) throw new JobParseError("review_gate is not an object");
+  const raw = value as Record<string, unknown>;
+  const gate: ReviewGate = {
+    gate_id: str(raw.gate_id),
+    dependency_key: str(raw.dependency_key) || "review",
+    required_evidence: strList(raw.required_evidence),
+    evidence_digest: str(raw.evidence_digest),
+    entered_at: str(raw.entered_at),
+  };
+  if (!gate.gate_id || !gate.evidence_digest || !gate.entered_at) throw new JobParseError("review_gate is missing its identity or evidence digest");
+  return gate;
+}
 export function normalizeJob(raw: unknown): JobState {
   if (typeof raw !== "object" || raw === null) throw new JobParseError("job state is not an object");
   const obj = raw as Record<string, unknown>;
@@ -348,6 +382,7 @@ export function normalizeJob(raw: unknown): JobState {
     ...(typeof obj.worker_session_id === "string" && obj.worker_session_id ? { worker_session_id: obj.worker_session_id } : {}),
     status,
     ...(obj.review_wait === undefined ? {} : { review_wait: normalizeReviewWait(obj.review_wait) }),
+    ...(obj.review_gate === undefined ? {} : { review_gate: normalizeReviewGate(obj.review_gate) }),
     ...(obj.handoff_wait === undefined ? {} : { handoff_wait: normalizeHandoffWait(obj.handoff_wait) }),
     objective: str(obj.objective),
     scope: strList(obj.scope),

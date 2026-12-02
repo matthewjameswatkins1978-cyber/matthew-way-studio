@@ -733,3 +733,24 @@ test("studio_checkpoint refuses human_confirmed even on the NEEDS_HUMAN resume e
   assert.deepEqual(job.job.evidence.human_confirmed, [], "nothing recorded");
   assert.equal(job.job.status, "NEEDS_HUMAN", "the refusal does not pop the block");
 });
+
+test("studio_status projects the real phase and the actor it waits on", async () => {
+  const { dir } = tempRepo();
+  const harness = makeHarness();
+  registerStudio(harness.api);
+  const ctx = ctxFor(dir, harness);
+  await emit(harness, "before_agent_start", { type: "before_agent_start", prompt: PACKET, systemPrompt: "", systemPromptOptions: {} } as PiBeforeAgentStartEvent, ctx);
+
+  const working = await harness.tools.get("studio_status")!.execute("ph1", {}, undefined, undefined, ctx);
+  assert.match(working.content[0]?.text ?? "", /phase: working · waiting on pi/);
+
+  await harness.tools.get("studio_blocked")!.execute(
+    "ph2",
+    { kind: "credential", reason: "no token", exact_human_need: "add a token", resume_condition: "token present" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const blocked = await harness.tools.get("studio_status")!.execute("ph3", {}, undefined, undefined, ctx);
+  assert.match(blocked.content[0]?.text ?? "", /phase: awaiting-owner · waiting on human/, "a blocker names the human, never a false completion");
+});
