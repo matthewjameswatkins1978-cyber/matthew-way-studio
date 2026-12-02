@@ -27,6 +27,7 @@ import { loadConfig, type StudioConfig } from "../src/config.js";
 import { commitFiles, isProtectedBranch, liveDirtyPaths, repoFacts, verifyRemoteSha, pushAndVerify, canonicalRepo, type RepoFacts } from "../src/git.js";
 import { assessBlockerAdmission, applyBlock, applyCheckpoint, applyComplete, applyCompletionRefused, applyHandoffWait, applyMemory, applyReviewWait, applyReviewWaitRecovery, evaluateCompletion, projectJobPhase, startMission, type BlockerInput } from "../src/mission.js";
 import { acknowledgeReview, importReviewComment, listPendingReviews, readPullRequest, readReviewDelivery } from "../src/review.js";
+import { describeCi, readCiState } from "../src/ci.js";
 import { fetchIssueComments } from "../src/inbox.js";
 import { applyWake } from "../src/mission.js";
 import { nextPollDelayMs, type HandoffMsg } from "../src/sleepwake.js";
@@ -1120,10 +1121,28 @@ export function registerStudio(pi: PiApi): void {
       if (pr.branch !== rt.facts.branch || pr.head_sha !== rt.facts.head_sha || pr.branch !== job.repo.branch || pr.head_sha !== job.repo.current_sha) {
         return textResult(`Cannot enter review wait: live PR ${pr.branch}@${pr.head_sha.slice(0, 12)} does not exactly match mission checkout ${rt.facts.branch}@${rt.facts.head_sha.slice(0, 12)}. Checkpoint or reconcile the current head first.`, undefined, true);
       }
+      // Read the actual CI state for this exact revision. It is recorded as
+      // machine evidence with no acceptance claim, and read BEFORE the gate
+      // opens, so the gate's evidence digest already includes it and a pending
+      // or failed run can never be mistaken for green.
+      const ci = readCiState(repository, pr.head_sha, rt.location.repoRoot ?? ctx.cwd);
       try {
         let rewaited = true;
         const waitRes = runMutation(rt, ctx, "place in review wait", (fresh) => {
-          const waiting = applyReviewWait(fresh, {
+          const withCi = ci.ok
+            ? applyCheckpoint(fresh, {
+                checks: [
+                  {
+                    name: `ci: ${repository}@${pr.head_sha.slice(0, 7)}`,
+                    status: ci.outcome,
+                    detail: describeCi(ci.checks).slice(0, 200),
+                    rev: pr.head_sha,
+                    observed_by: "machine",
+                  },
+                ],
+              })
+            : fresh;
+          const waiting = applyReviewWait(withCi, {
             repository,
             pull_request: pr.number,
             url: pr.url,
@@ -1146,7 +1165,8 @@ export function registerStudio(pi: PiApi): void {
           safeNotify(ctx, `studio: waiting for review · PR #${pr.number} @ ${pr.head_sha.slice(0, 7)}`, "info");
         }
         updateStatus(ctx, waiting, rt.config);
-        return textResult(`WAITING_REVIEW: ${repository} PR #${pr.number} ${pr.branch}@${pr.head_sha}. Automatic continuation is stopped until an authorized decision is validated.`, { job_id: waiting.job_id, worker_session_id: sessionId, repository, pull_request: pr.number, head_sha: pr.head_sha });
+        const ciLine = ci.ok ? ` CI: ${ci.outcome} (${describeCi(ci.checks)}).` : ` CI not read: ${ci.reason}.`;
+        return textResult(`WAITING_REVIEW: ${repository} PR #${pr.number} ${pr.branch}@${pr.head_sha}.${ciLine} Automatic continuation is stopped until an authorized decision is validated.`, { job_id: waiting.job_id, worker_session_id: sessionId, repository, pull_request: pr.number, head_sha: pr.head_sha, ci: ci.ok ? ci.outcome : "unavailable" });
       } catch (error) {
         return textResult(`Cannot enter review wait: ${error instanceof Error ? error.message : String(error)}`, undefined, true);
       }
