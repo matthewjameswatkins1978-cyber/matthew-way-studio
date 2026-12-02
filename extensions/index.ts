@@ -35,7 +35,7 @@ import { readHeartbeat } from "../src/workshop.js";
 import { discoverLanternTools, lanternContextResult, readSnapshot } from "../src/lantern.js";
 import { isSubstantivePacket, classifyInstruction, detectControlIntent, detectLegacyAdoptionIntent, detectReviewRecoveryIntent, explicitMissionResume, looksLikeResumeAttempt } from "../src/packet.js";
 import { renderMissionBrief, renderNeedsHuman, renderReceipt } from "../src/receipt.js";
-import { canTransition, progressSignature, terminalStatus, type BlockerKind, type JobState } from "../src/schema.js";
+import { canTransition, coerceCheckStatus, progressSignature, terminalStatus, type BlockerKind, type JobState } from "../src/schema.js";
 import { renderRuleSnapshot } from "../src/rules.js";
 import { rolePreferenceSection } from "../src/roles.js";
 import { requestsExecutionHold } from "../src/authority.js";
@@ -1296,6 +1296,9 @@ export function registerStudio(pi: PiApi): void {
             accepts: Type.Optional(
               Type.Array(Type.Integer({ minimum: 1 }), { description: "1-based acceptance items this check evidences (see studio_status)" }),
             ),
+            rev: Type.Optional(Type.String({ description: "Revision the check actually ran against. Bound automatically when head_sha is supplied; a check bound to an older revision can never complete a newer tree." })),
+            dirty: Type.Optional(Type.Boolean({ description: "Whether the tree was uncommitted when the check ran. Recorded from live git status when omitted." })),
+            observed_by: Type.Optional(Type.String({ description: "machine | model — who produced the observation. Defaults to unspecified." })),
           }),
           { description: "Machine checks actually run during this mission" },
         ),
@@ -1337,6 +1340,11 @@ export function registerStudio(pi: PiApi): void {
         rebindRoot = probe.root;
       }
       const checks = parseChecks(params["checks"]);
+      // Record what git actually says about the tree at checkpoint time. Evidence
+      // taken from a dirty tree is not evidence about the committed bytes, and
+      // leaving that unknown made the two indistinguishable.
+      const missionRoot = rebindRoot ?? job.repo.root;
+      const liveDirty = missionRoot ? liveDirtyPaths(missionRoot, 200).length > 0 : undefined;
       const humanConfirmed = Array.isArray(params["human_confirmed"])
         ? [...new Set(params["human_confirmed"].filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1))].slice(0, 32)
         : [];
@@ -1368,7 +1376,7 @@ export function registerStudio(pi: PiApi): void {
           lantern: lanternStatus(str(params["lantern"])),
           lantern_refs: strArray(params["lantern_refs"]),
           decisions_loaded: strArray(params["decisions_loaded"]),
-        }, { resumeEdge: stateFor(ctx).humanSinceBlock });
+        }, { resumeEdge: stateFor(ctx).humanSinceBlock, liveDirty });
       });
       if (!checkpointRes.ok || !checkpointRes.job) return textResult(checkpointRes.reason ?? "refused", { job_id: job.job_id, detached: true }, true);
       const updated = checkpointRes.job;
@@ -1957,19 +1965,40 @@ function strArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && v.trim().length > 0) : [];
 }
 
-function parseChecks(value: unknown): { name: string; status: "pass" | "fail" | "skip"; detail?: string; accepts?: number[] }[] | undefined {
+type ParsedCheck = {
+  name: string;
+  status: "pass" | "fail" | "skip" | "pending";
+  detail?: string;
+  accepts?: number[];
+  rev?: string;
+  dirty?: boolean;
+  observed_by?: "machine" | "model";
+};
+
+function parseChecks(value: unknown): ParsedCheck[] | undefined {
   if (!Array.isArray(value)) return undefined;
-  const out: { name: string; status: "pass" | "fail" | "skip"; detail?: string; accepts?: number[] }[] = [];
+  const out: ParsedCheck[] = [];
   for (const item of value) {
     const rec = item as Record<string, unknown>;
     const name = typeof rec?.name === "string" ? rec.name : "";
     if (!name) continue;
-    const raw = String(rec.status ?? "pass").toLowerCase();
-    const status: "pass" | "fail" | "skip" = raw.startsWith("f") ? "fail" : raw.startsWith("s") ? "skip" : "pass";
+    // Shared with the ledger schema on purpose: the duplicated shortcut here was
+    // how "pending" became a pass and "success" became a skip.
+    const status = coerceCheckStatus(rec.status);
     const accepts = Array.isArray(rec.accepts)
       ? [...new Set(rec.accepts.filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1))].slice(0, 32)
       : undefined;
-    out.push({ name, status, detail: typeof rec.detail === "string" ? rec.detail : undefined, accepts });
+    const rev = typeof rec.rev === "string" && /^[0-9a-f]{7,40}$/i.test(rec.rev) ? rec.rev.toLowerCase() : undefined;
+    const observedBy = rec.observed_by === "machine" || rec.observed_by === "model" ? rec.observed_by : undefined;
+    out.push({
+      name,
+      status,
+      detail: typeof rec.detail === "string" ? rec.detail : undefined,
+      accepts,
+      rev,
+      dirty: typeof rec.dirty === "boolean" ? rec.dirty : undefined,
+      observed_by: observedBy,
+    });
   }
   return out.length ? out : undefined;
 }

@@ -29,7 +29,7 @@ import type { LedgerLocation } from "../src/paths.js";
 import type { RepoFacts } from "../src/git.js";
 import { applyCheckpoint, evaluateCompletion, startMission } from "../src/mission.js";
 import { decideContinuation } from "../src/continuation.js";
-import { normalizeJob, type JobState } from "../src/schema.js";
+import { coerceCheckStatus, normalizeJob, type JobState } from "../src/schema.js";
 
 function facts(over: Partial<RepoFacts> = {}): RepoFacts {
   return {
@@ -242,4 +242,84 @@ test("continuation lists open acceptance by index, not by prose substring", () =
   // told the agent to prove work the gate already accepted.
   assert.match(decision.instruction, /ACCEPTANCE STILL OPEN: tests pass/);
   assert.doesNotMatch(decision.instruction, /ACCEPTANCE STILL OPEN:.*pushed/);
+});
+
+test("live dirty state is recorded on checks instead of left unknown", () => {
+  const dirty = applyCheckpoint(
+    mission(),
+    { head_sha: TESTED, checks: [{ name: "npm test", status: "pass", accepts: [1] }] },
+    { liveDirty: true },
+  );
+  assert.equal(dirty.evidence.checks[0]?.dirty, true, "an uncommitted tree is recorded, not guessed clean");
+
+  const clean = applyCheckpoint(
+    mission(),
+    { head_sha: TESTED, checks: [{ name: "npm test", status: "pass", accepts: [1] }] },
+    { liveDirty: false },
+  );
+  assert.equal(clean.evidence.checks[0]?.dirty, false);
+
+  const declared = applyCheckpoint(
+    mission(),
+    { head_sha: TESTED, checks: [{ name: "npm test", status: "pass", dirty: false }] },
+    { liveDirty: true },
+  );
+  assert.equal(declared.evidence.checks[0]?.dirty, false, "an explicit per-check declaration wins over the live default");
+});
+
+test("evidence from an uncommitted tree is surfaced rather than silently trusted", () => {
+  const job = applyCheckpoint(
+    mission(),
+    { head_sha: TESTED, checks: [{ name: "npm test", status: "pass", accepts: [1, 2] }], pushed_shas: [TESTED] },
+    { liveDirty: true },
+  );
+  const gate = evaluateCompletion(job, {
+    outcome: "COMPLETE",
+    summary: "shipped",
+    head_sha: TESTED,
+    pushed_sha: TESTED,
+    push_verified: true,
+  });
+  assert.equal(gate.ok, true, "a dirty-tree check is honest evidence, not a false success on its own");
+  assert.ok(
+    gate.warnings.some((w) => /uncommitted tree/.test(w) && w.includes("npm test")),
+    gate.warnings.join(" | "),
+  );
+});
+
+test("a pending or unknown check status is never recorded as a pass", () => {
+  // The first-letter shortcut mapped "pending"/"queued"/"running" to pass and
+  // "success" to skip, so a queued CI job looked green and a real green run
+  // covered nothing.
+  assert.equal(coerceCheckStatus("pending"), "pending");
+  assert.equal(coerceCheckStatus("queued"), "pending");
+  assert.equal(coerceCheckStatus("in progress"), "pending");
+  assert.equal(coerceCheckStatus("running"), "pending");
+  assert.equal(coerceCheckStatus("whatever"), "pending", "unknown is undecided, never green");
+  assert.equal(coerceCheckStatus("success"), "pass");
+  assert.equal(coerceCheckStatus("SUCCESS"), "pass");
+  assert.equal(coerceCheckStatus("green"), "pass");
+  assert.equal(coerceCheckStatus("ok"), "pass");
+  assert.equal(coerceCheckStatus("skipped"), "skip");
+  assert.equal(coerceCheckStatus("cancelled"), "skip");
+  assert.equal(coerceCheckStatus("failed"), "fail");
+  assert.equal(coerceCheckStatus(undefined), "pass", "an omitted status keeps the explicit default");
+});
+
+test("a pending check blocks COMPLETE instead of looking green", () => {
+  const job = applyCheckpoint(mission(), {
+    head_sha: TESTED,
+    checks: [{ name: "ci run 46821819944", status: "pending", accepts: [1, 2] }],
+    pushed_shas: [TESTED],
+  });
+  assert.equal(job.evidence.checks[0]?.status, "pending");
+  const gate = evaluateCompletion(job, {
+    outcome: "COMPLETE",
+    summary: "shipped",
+    head_sha: TESTED,
+    pushed_sha: TESTED,
+    push_verified: true,
+  });
+  assert.equal(gate.ok, false, "a running CI job is not a finished one");
+  assert.ok(gate.problems.some((p) => /checks still pending: ci run 46821819944/.test(p)), gate.problems.join(" | "));
 });

@@ -424,7 +424,7 @@ export interface CheckpointInput {
   human_confirmed?: number[];
   /** Small corrected assumption/crossed wire. Preserved without rewriting mission history. */
   reconciliation?: string;
-  checks?: { name: string; status: "pass" | "fail" | "skip"; detail?: string; accepts?: number[]; rev?: string; dirty?: boolean; observed_by?: "machine" | "model" }[];
+  checks?: { name: string; status: "pass" | "fail" | "skip" | "pending"; detail?: string; accepts?: number[]; rev?: string; dirty?: boolean; observed_by?: "machine" | "model" }[];
   commits?: string[];
   pushed_shas?: string[];
   artifacts?: string[];
@@ -435,7 +435,7 @@ export interface CheckpointInput {
   decisions_loaded?: string[];
 }
 
-function mergeChecks(existing: CheckEvidence[], incoming: CheckpointInput["checks"], rev?: string): CheckEvidence[] {
+function mergeChecks(existing: CheckEvidence[], incoming: CheckpointInput["checks"], rev?: string, liveDirty?: boolean): CheckEvidence[] {
   if (!incoming?.length) return existing;
   const byName = new Map(existing.map((c) => [c.name, c]));
   const at = new Date().toISOString();
@@ -453,7 +453,11 @@ function mergeChecks(existing: CheckEvidence[], incoming: CheckpointInput["check
       // it lags the real tree whenever commits happen between checkpoints, and
       // binding to it would manufacture false staleness.
       rev: check.rev?.trim() ? check.rev.trim().toLowerCase() : boundRev,
-      dirty: typeof check.dirty === "boolean" ? check.dirty : undefined,
+      // A check recorded while the tree had uncommitted changes did not test the
+      // committed bytes. The caller may declare it per check; otherwise the
+      // live git state at checkpoint time is recorded instead of leaving it
+      // unknown, which is what made dirty evidence indistinguishable from clean.
+      dirty: typeof check.dirty === "boolean" ? check.dirty : liveDirty,
       observed_by: check.observed_by,
     });
   }
@@ -482,7 +486,7 @@ function appendReconciliation(
  * mission back to WORKING from inside a turn, so `NEEDS_HUMAN -> WORKING` stays
  * a real, tested edge.
  */
-export function applyCheckpoint(job: JobState, input: CheckpointInput, opts: { resumeEdge?: boolean } = {}): JobState {
+export function applyCheckpoint(job: JobState, input: CheckpointInput, opts: { resumeEdge?: boolean; liveDirty?: boolean } = {}): JobState {
   const next: JobState = {
     ...job,
     progress: {
@@ -493,7 +497,7 @@ export function applyCheckpoint(job: JobState, input: CheckpointInput, opts: { r
       reconciliations: appendReconciliation(job.progress.reconciliations, input.reconciliation),
     },
     evidence: {
-      checks: mergeChecks(job.evidence.checks, input.checks, input.head_sha),
+      checks: mergeChecks(job.evidence.checks, input.checks, input.head_sha, opts.liveDirty),
       commits: uniqueCap(job.evidence.commits, input.commits, 60),
       pushed_shas: uniqueCap(job.evidence.pushed_shas, input.pushed_shas, 60),
       artifacts: uniqueCap(job.evidence.artifacts, input.artifacts, 40),
@@ -694,6 +698,17 @@ export function evaluateCompletion(
           `${unbound.length} passing check(s) carry no revision binding (legacy record): ${unbound.map((c) => c.name).join(", ")} — re-record them to bind evidence to the tested tree`,
         );
       }
+    }
+    const pending = job.evidence.checks.filter((c) => c.status === "pending");
+    if (pending.length > 0) {
+      problems.push(`checks still pending: ${pending.map((c) => c.name).join(", ")} — a queued or running check is not green; wait for the actual result before COMPLETE`);
+    }
+    // A failed check is already a problem above; skipped checks cover nothing.
+    const dirtyEvidence = job.evidence.checks.filter((c) => c.status === "pass" && c.dirty === true);
+    if (dirtyEvidence.length > 0) {
+      warnings.push(
+        `${dirtyEvidence.length} passing check(s) ran against an uncommitted tree: ${dirtyEvidence.map((c) => c.name).join(", ")} — the tested bytes may differ from the final revision; re-record them from a clean tree if that matters`,
+      );
     }
     if (opts.dirty) problems.push("worktree is dirty: commit or reconcile the unexpected changes before COMPLETE");
     const failed = job.evidence.checks.filter((c) => c.status === "fail");

@@ -754,3 +754,26 @@ test("studio_status projects the real phase and the actor it waits on", async ()
   const blocked = await harness.tools.get("studio_status")!.execute("ph3", {}, undefined, undefined, ctx);
   assert.match(blocked.content[0]?.text ?? "", /phase: awaiting-owner · waiting on human/, "a blocker names the human, never a false completion");
 });
+
+test("studio_checkpoint records the live tree state on checks", async () => {
+  const { dir } = tempRepo();
+  const harness = makeHarness();
+  registerStudio(harness.api);
+  const ctx = ctxFor(dir, harness);
+  const location = ledgerLocation(dir);
+  await emit(harness, "before_agent_start", { type: "before_agent_start", prompt: PACKET, systemPrompt: "", systemPromptOptions: {} } as PiBeforeAgentStartEvent, ctx);
+
+  fs.writeFileSync(path.join(dir, "untracked.txt"), "x\n", "utf8");
+  await harness.tools.get("studio_checkpoint")!.execute("d1", { checks: [{ name: "npm test", status: "pass" }] }, undefined, undefined, ctx);
+  const dirty = readJob(location);
+  assert.equal(dirty.kind, "loaded");
+  if (dirty.kind !== "loaded") return;
+  assert.equal(dirty.job.evidence.checks[0]?.dirty, true, "uncommitted bytes are recorded as dirty, not assumed clean");
+
+  execFileSync("git", ["add", "-A"], { cwd: dir });
+  execFileSync("git", ["commit", "-m", "chore: tree"], { cwd: dir });
+  await harness.tools.get("studio_checkpoint")!.execute("d2", { checks: [{ name: "npm test", status: "pass" }] }, undefined, undefined, ctx);
+  const clean = readJob(location);
+  if (clean.kind !== "loaded") return;
+  assert.equal(clean.job.evidence.checks[0]?.dirty, false, "a committed tree records clean evidence");
+});

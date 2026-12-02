@@ -46,7 +46,8 @@ export const BLOCKER_KINDS: readonly BlockerKind[] = [
 
 export interface CheckEvidence {
   name: string;
-  status: "pass" | "fail" | "skip";
+  /** "pending" means undecided (queued/running/unknown) and never covers acceptance. */
+  status: "pass" | "fail" | "skip" | "pending";
   detail?: string;
   at: string;
   /** Revision the check was actually observed against. Stale evidence never covers a newer tree. */
@@ -243,12 +244,21 @@ function str(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback;
 }
 
-/** Coerce sloppy status spellings ("failed", "skipped") instead of inventing a pass. */
-function coerceCheckStatus(value: unknown): CheckEvidence["status"] {
-  const raw = String(value ?? "pass").toLowerCase();
-  if (raw.startsWith("f")) return "fail";
-  if (raw.startsWith("s")) return "skip";
-  return "pass";
+/**
+ * Coerce sloppy status spellings instead of inventing a verdict.
+ *
+ * The first-letter shortcut this replaced was wrong in both directions:
+ * "success" starts with s and was recorded as SKIPPED, while "pending",
+ * "queued" and "running" fell through to PASS. A pending CI job was therefore
+ * a green check. Undecided and unknown values are now "pending", which can
+ * never cover acceptance.
+ */
+export function coerceCheckStatus(value: unknown): CheckEvidence["status"] {
+  const raw = String(value ?? "pass").toLowerCase().replace(/[_-]+/g, " ").trim();
+  if (raw === "ok" || raw === "green" || raw.startsWith("pass") || raw.startsWith("success") || raw === "succeeded") return "pass";
+  if (raw === "red" || raw === "error" || raw.startsWith("fail") || raw.startsWith("errored")) return "fail";
+  if (raw.startsWith("skip") || raw === "ignored" || raw === "neutral" || raw.startsWith("cancel")) return "skip";
+  return "pending";
 }
 function strList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && v.length > 0) : [];
