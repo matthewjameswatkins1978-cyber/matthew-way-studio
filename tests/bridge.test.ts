@@ -237,6 +237,49 @@ test("Studio may emit only non-approval kinds", () => {
   assert.match(forbidden.ok === false ? forbidden.reason : "", /does not claim completion or approval/);
 });
 
+test("parses the exact envelope the client actually stamps on the wire", () => {
+  // Shape verified against switchboard-pi 02db6d4 buildJobFields and
+  // doorbell/runtime.ts payloadField: an OBJECT with camelCase identity fields
+  // plus the ordinary text body. Extra fields must be tolerated, not rejected.
+  const bound = bindGate(gatedMission(), { job_id: "wrji-job-1", attempt_id: "attempt-1", repo: "acme/widget", reviewer: "reviewer-1", now: NOW });
+  const job = applyCheckpoint(bound.job, {
+    head_sha: HEAD,
+    checks: [{ name: "review response", status: "pass", accepts: [2], rev: HEAD }],
+  });
+  const wire = {
+    kind: "job/continuation.v1",
+    message_id: "sb-1234",
+    payload: {
+      text: "evidence attached for the reviewer gate",
+      jobId: "wrji-job-1",
+      attemptId: "attempt-1",
+      evidenceDigest: evidenceDigest(job),
+      gateId: job.review_gate!.gate_id,
+      headSha: HEAD,
+      repo: "acme/widget",
+      reviewer: "reviewer-1",
+      unknownFutureField: "ignored",
+    },
+  };
+  const out = applyBridgeMessage(job, wire, NOW);
+  assert.equal(out.action, "reopened", out.reason);
+
+  // gateId is optional on the client side; an absent one is tolerated, a wrong
+  // one is not, because a wrong gate id means a different gate.
+  const withoutGate = { ...wire, payload: { ...wire.payload, gateId: undefined } };
+  assert.equal(applyBridgeMessage(job, withoutGate as never, NOW).action, "reopened");
+  const otherGate = { ...wire, payload: { ...wire.payload, gateId: "0".repeat(32) } };
+  assert.equal(applyBridgeMessage(job, otherGate, NOW).action, "refused");
+});
+
+test("a payload that is not an object is refused rather than guessed", () => {
+  const bound = bindGate(gatedMission(), { job_id: "wrji-job-1", attempt_id: "attempt-1", repo: "acme/widget", reviewer: "reviewer-1", now: NOW });
+  const asString = { kind: "job/continuation.v1", payload: JSON.stringify({ jobId: "wrji-job-1", attemptId: "attempt-1" }) as unknown as Record<string, unknown> };
+  const out = applyBridgeMessage(bound.job, asString, NOW);
+  assert.equal(out.action, "refused");
+  assert.match(out.reason, /is for job \(none\)/);
+});
+
 test("a gate cannot be re-pointed at another attempt, and identity survives reload", () => {
   const bound = bindGate(gatedMission(), { job_id: "wrji-job-1", attempt_id: "attempt-1", repo: "acme/widget", reviewer: "reviewer-1", now: NOW });
   const moved = bindGate(bound.job, { job_id: "wrji-job-1", attempt_id: "attempt-2", repo: "acme/widget", reviewer: "reviewer-1" });
