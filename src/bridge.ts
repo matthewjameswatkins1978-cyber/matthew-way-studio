@@ -150,7 +150,12 @@ export function applyBridgeMessage(job: JobState, msg: BridgeMessage, now?: stri
   // is corroborated below - that is the evidenced re-dispatch, and the binding
   // follows it so both components keep one counter.
   const attemptIsCurrent = attemptId === bridge.attempt_id;
-  if (!attemptIsCurrent && msg.kind !== "job/continuation.v1") {
+  // A continuation may declare the dispatch it is about to create (current + 1),
+  // which is the value the client's beginAttempt lands on. Anything further
+  // ahead is not a resume, it is a claim about a future this mission cannot see.
+  const attemptIsNext = /^\d+$/.test(attemptId) && /^\d+$/.test(bridge.attempt_id) && Number(attemptId) === Number(bridge.attempt_id) + 1;
+  const attemptMayAdvance = attemptIsCurrent || (msg.kind === "job/continuation.v1" && attemptIsNext);
+  if (!attemptMayAdvance) {
     return refuse(job, `message is for attempt ${attemptId || "(none)"}; attempt ${bridge.attempt_id} is current, so this is stale or superseded`);
   }
   if (gateId && gateId !== bridge.gate_id) return refuse(job, "message names a different gate than the one open");

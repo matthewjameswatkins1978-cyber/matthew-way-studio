@@ -262,27 +262,35 @@ test("routing identity follows a reviewer reassignment", () => {
   assert.equal(approval.action, "accepted");
 });
 
-test("one attempt counter: a corroborated resume advances the binding", () => {
-  let job = bindGate(gatedMission(), { job_id: "wrji-job-1", attempt_id: "attempt-1", repo: "acme/widget", reviewer: "reviewer-1", now: NOW }).job;
+test("one attempt counter: a continuation may declare the dispatch it creates", () => {
+  // Client-side attempts are numeric strings (record.attempt). A continuation
+  // may carry current+1 - the dispatch the resume creates - because that is the
+  // value the client's beginAttempt lands on. That is how one counter serves
+  // both halves without either side guessing.
+  let job = bindGate(gatedMission(), { job_id: "wrji-job-1", attempt_id: "1", repo: "acme/widget", reviewer: "reviewer-1", now: NOW }).job;
   job = applyCheckpoint(job, { head_sha: HEAD, checks: [{ name: "review response", status: "pass", accepts: [2], rev: HEAD }] });
   const digest = evidenceDigest(job);
 
-  // The client re-dispatches on evidence: attempt 2 carries the new digest.
-  const resumed = applyBridgeMessage(job, message(job, "job/continuation.v1", { attemptId: "attempt-2", evidenceDigest: digest }), NOW);
+  const resumed = applyBridgeMessage(job, message(job, "job/continuation.v1", { attemptId: "2", evidenceDigest: digest }), NOW);
   assert.equal(resumed.action, "reopened", resumed.reason);
-  assert.equal(resumed.job.bridge?.attempt_id, "attempt-2", "the binding follows the evidenced re-dispatch");
+  assert.equal(resumed.job.bridge?.attempt_id, "2", "binding and client land on the same attempt");
   job = resumed.job;
 
-  // The advanced attempt is now the current one; replay dedupes, it does not reopen again.
-  assert.equal(applyBridgeMessage(job, message(job, "job/continuation.v1", { attemptId: "attempt-2", evidenceDigest: digest }), NOW).action, "deduped");
+  // Replay at the now-current attempt dedupes rather than reopening again.
+  assert.equal(applyBridgeMessage(job, message(job, "job/continuation.v1", { attemptId: "2", evidenceDigest: digest }), NOW).action, "deduped");
 
-  // A different attempt may not advance anything with evidence we do not hold.
-  const fabricated = applyBridgeMessage(job, message(job, "job/continuation.v1", { attemptId: "attempt-3", evidenceDigest: "f".repeat(64) }), NOW);
-  assert.equal(fabricated.action, "refused");
-  assert.equal(fabricated.job.bridge?.attempt_id, "attempt-2", "a refusal never advances the binding");
+  // Leaping further ahead is not a resume; the future is not evidence.
+  const leap = applyBridgeMessage(job, message(job, "job/continuation.v1", { attemptId: "4", evidenceDigest: digest }), NOW);
+  assert.equal(leap.action, "refused");
+  assert.equal(leap.job.bridge?.attempt_id, "2", "a refusal never advances the binding");
 
-  // Informational kinds still require the exact current attempt.
-  const staleAck = applyBridgeMessage(job, message(job, "job/accepted.v1", { attemptId: "attempt-1" }), NOW);
+  // The old attempt is stale even when it carries the right digest.
+  assert.match(applyBridgeMessage(job, message(job, "job/continuation.v1", { attemptId: "1", evidenceDigest: digest }), NOW).reason, /stale or superseded/);
+
+  // Informational kinds at the advanced attempt are accepted...
+  assert.equal(applyBridgeMessage(job, message(job, "job/accepted.v1", { attemptId: "2" }), NOW).action, "recorded");
+  // ...and at the old attempt are not.
+  const staleAck = applyBridgeMessage(job, message(job, "job/accepted.v1", { attemptId: "1" }), NOW);
   assert.equal(staleAck.action, "refused");
   assert.match(staleAck.reason, /stale or superseded/);
 });
