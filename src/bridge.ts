@@ -146,6 +146,12 @@ export function applyBridgeMessage(job: JobState, msg: BridgeMessage, now?: stri
   if (jobId !== bridge.job_id) return refuse(job, `message is for job ${jobId || "(none)"}, this mission is bound to ${bridge.job_id}`);
   if (attemptId !== bridge.attempt_id) return refuse(job, `message is for attempt ${attemptId || "(none)"}; attempt ${bridge.attempt_id} is current, so this is stale or superseded`);
   if (gateId && gateId !== bridge.gate_id) return refuse(job, "message names a different gate than the one open");
+  const addressedTo = typeof payload.reviewer === "string" ? payload.reviewer : "";
+  if (addressedTo && addressedTo !== bridge.reviewer) {
+    // Bounded routing: evidence addressed to another reviewer is not this
+    // mission's evidence, even when the job and attempt happen to match.
+    return refuse(job, `evidence is addressed to ${addressedTo}; this gate is assigned to ${bridge.reviewer}`);
+  }
 
   const kind = msg.kind;
   const known: BridgeKind[] = [...EMITTABLE_KINDS, "job/complete.v1", "job/failed.v1"];

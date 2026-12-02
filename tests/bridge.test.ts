@@ -237,6 +237,30 @@ test("Studio may emit only non-approval kinds", () => {
   assert.match(forbidden.ok === false ? forbidden.reason : "", /does not claim completion or approval/);
 });
 
+test("misaddressed evidence and reordered messages do not move the gate", () => {
+  const bound = bindGate(gatedMission(), { job_id: "wrji-job-1", attempt_id: "attempt-1", repo: "acme/widget", reviewer: "reviewer-1", now: NOW });
+  let job = applyCheckpoint(bound.job, {
+    head_sha: HEAD,
+    checks: [{ name: "review response", status: "pass", accepts: [2], rev: HEAD }],
+  });
+
+  // Evidence addressed to a different reviewer is refused even though job,
+  // attempt and digest all match.
+  const misrouted = applyBridgeMessage(job, message(job, "job/continuation.v1", { reviewer: "reviewer-9" }), NOW);
+  assert.equal(misrouted.action, "refused");
+  assert.match(misrouted.reason, /addressed to reviewer-9/);
+  assert.equal(misrouted.job.status, "WAITING_REVIEW");
+
+  // Ordering: a HOLD arriving after the continuation does not re-block work that
+  // has legitimately resumed, and it is recorded rather than replayed.
+  const resumed = applyBridgeMessage(job, message(job, "job/continuation.v1"), NOW);
+  assert.equal(resumed.action, "reopened");
+  job = resumed.job;
+  const lateHold = applyBridgeMessage(job, message(job, "job/blocked.v1"), NOW);
+  assert.equal(lateHold.action, "recorded");
+  assert.equal(lateHold.job.status, "WORKING", "a late HOLD cannot undo a corroborated resume");
+});
+
 test("parses the exact envelope the client actually stamps on the wire", () => {
   // Shape verified against switchboard-pi 02db6d4 buildJobFields and
   // doorbell/runtime.ts payloadField: an OBJECT with camelCase identity fields
