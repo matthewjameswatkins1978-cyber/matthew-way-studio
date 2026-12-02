@@ -169,6 +169,32 @@ export interface ReviewGate {
   /** Digest of the material evidence recorded when the gate opened. */
   evidence_digest: string;
   entered_at: string;
+  /**
+   * Set once when an authorised reviewer approval is consumed. Approval is
+   * one-shot: replaying it must never approve a second time.
+   */
+  approval_consumed_at?: string;
+}
+/**
+ * WRJI-002 cross-component binding: the Switchboard job and attempt this
+ * Studio gate belongs to. Studio never performs the remote work, so this record
+ * is what lets an inbound typed outcome be matched against local truth instead
+ * of trusted on its own word.
+ */
+export interface BridgeBinding {
+  transport: "switchboard.v1";
+  /** Switchboard logical job id (stable across attempts). */
+  job_id: string;
+  /** Dispatch attempt this gate is bound to. */
+  attempt_id: string;
+  /** Studio gate identity, so the two halves cannot drift apart. */
+  gate_id: string;
+  /** Material-evidence digest at binding time. */
+  evidence_digest: string;
+  repo: string;
+  head_sha: string;
+  reviewer: string;
+  bound_at: string;
 }
 /**
  * Durable handoff-wait target for WAITING_HANDOFF (peer handoffs, not reviews).
@@ -207,6 +233,8 @@ export interface JobState extends JobContract {
   review_wait?: ReviewWaitTarget;
   /** Present while a reviewer gate is open; kept after reopen for provenance. */
   review_gate?: ReviewGate;
+  /** Cross-component identity for this gate, when it belongs to a Switchboard job. */
+  bridge?: BridgeBinding;
   handoff_wait?: HandoffWaitTarget;
   human_dogfood: JobDogfood;
   continuation: JobContinuation;
@@ -335,6 +363,37 @@ function normalizeHandoffWait(value: unknown): HandoffWaitTarget | undefined {
   }
   return target;
 }
+const BRIDGE_ID = /^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const HEX40 = /^[0-9a-f]{40}$/;
+const HEX32 = /^[0-9a-f]{32}$/;
+
+/**
+ * Accept a stored bridge binding or reject it. A binding with a broken identity
+ * would let a wrong job or attempt drive this mission, so every part is checked.
+ */
+function normalizeBridge(value: unknown): BridgeBinding | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null) throw new JobParseError("bridge is not an object");
+  const raw = value as Record<string, unknown>;
+  const bridge: BridgeBinding = {
+    transport: "switchboard.v1",
+    job_id: str(raw.job_id),
+    attempt_id: str(raw.attempt_id),
+    gate_id: str(raw.gate_id).toLowerCase(),
+    evidence_digest: str(raw.evidence_digest).toLowerCase(),
+    repo: str(raw.repo),
+    head_sha: str(raw.head_sha).toLowerCase(),
+    reviewer: str(raw.reviewer),
+    bound_at: str(raw.bound_at),
+  };
+  if (!BRIDGE_ID.test(bridge.job_id) || !BRIDGE_ID.test(bridge.attempt_id)) throw new JobParseError("bridge has an invalid job or attempt id");
+  if (!HEX32.test(bridge.gate_id)) throw new JobParseError("bridge gate_id is not a studio gate identity");
+  if (!HEX64.test(bridge.evidence_digest)) throw new JobParseError("bridge evidence_digest is not a sha256 digest");
+  if (!HEX40.test(bridge.head_sha)) throw new JobParseError("bridge head_sha is not a revision");
+  if (!bridge.repo || !bridge.reviewer || !bridge.bound_at) throw new JobParseError("bridge is missing repository, reviewer or binding time");
+  return bridge;
+}
 /** Accept a stored gate blob or reject it; a gate without identity is not a gate. */
 function normalizeReviewGate(value: unknown): ReviewGate | undefined {
   if (value === undefined) return undefined;
@@ -347,6 +406,7 @@ function normalizeReviewGate(value: unknown): ReviewGate | undefined {
     evidence_digest: str(raw.evidence_digest),
     entered_at: str(raw.entered_at),
   };
+  if (typeof raw.approval_consumed_at === "string" && raw.approval_consumed_at) gate.approval_consumed_at = raw.approval_consumed_at;
   if (!gate.gate_id || !gate.evidence_digest || !gate.entered_at) throw new JobParseError("review_gate is missing its identity or evidence digest");
   return gate;
 }
@@ -393,6 +453,7 @@ export function normalizeJob(raw: unknown): JobState {
     status,
     ...(obj.review_wait === undefined ? {} : { review_wait: normalizeReviewWait(obj.review_wait) }),
     ...(obj.review_gate === undefined ? {} : { review_gate: normalizeReviewGate(obj.review_gate) }),
+    ...(obj.bridge === undefined ? {} : { bridge: normalizeBridge(obj.bridge) }),
     ...(obj.handoff_wait === undefined ? {} : { handoff_wait: normalizeHandoffWait(obj.handoff_wait) }),
     objective: str(obj.objective),
     scope: strList(obj.scope),
@@ -497,6 +558,11 @@ export function normalizeJob(raw: unknown): JobState {
   }
   if (job.handoff_wait && (job.handoff_wait.job_id !== job.job_id || job.handoff_wait.branch !== job.repo.branch || job.handoff_wait.head_sha.toLowerCase() !== job.repo.current_sha.toLowerCase())) {
     throw new JobParseError("handoff_wait identity does not match its job, branch and current head SHA");
+  }
+  // The two halves of one gate must agree: a bridge pointing at a different
+  // gate than the open one is a crossed wire, not a recoverable detail.
+  if (job.bridge && job.review_gate && job.bridge.gate_id !== job.review_gate.gate_id) {
+    throw new JobParseError("bridge gate_id does not match the active review gate");
   }
   if (job.status === "WAITING_REVIEW" && !job.review_wait) throw new JobParseError("WAITING_REVIEW has no exact review target");
   if (job.status === "WAITING_HANDOFF" && !job.handoff_wait) throw new JobParseError("WAITING_HANDOFF has no exact handoff target");

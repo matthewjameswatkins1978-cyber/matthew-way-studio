@@ -268,7 +268,19 @@ export function applyReviewWait(job: JobState, input: ReviewWaitInput): JobState
     ...transitioned,
     status: "WAITING_REVIEW",
     review_wait: { ...input, job_id: job.job_id, requested_at: now },
-    review_gate: { gate_id: gateId, dependency_key, required_evidence, evidence_digest: digest, entered_at: now },
+    review_gate: {
+      gate_id: gateId,
+      dependency_key,
+      required_evidence,
+      evidence_digest: digest,
+      entered_at: now,
+      // An approval already consumed for this exact gate identity stays consumed
+      // across a reopen: otherwise closing and reopening the gate would launder
+      // one approval into a second one.
+      ...(job.review_gate && job.review_gate.gate_id === gateId && job.review_gate.approval_consumed_at
+        ? { approval_consumed_at: job.review_gate.approval_consumed_at }
+        : {}),
+    },
     blocker: undefined,
     continuation: { ...job.continuation, allowed: false, reason: `waiting for gate ${dependency_key}` },
     updated_at: now,
@@ -543,6 +555,12 @@ export function applyCheckpoint(job: JobState, input: CheckpointInput, opts: { r
   } else if (terminalStatus(job.status)) {
     // Recording evidence against a closed mission is allowed; reopening is not.
     next.continuation = { ...next.continuation, allowed: false };
+  } else if (job.status === "WAITING_REVIEW" && job.review_gate && job.bridge) {
+    // WRJI-002: a gate bound to a Switchboard job belongs to that job. New local
+    // evidence is recorded (above) but does not resume on its own, because the
+    // remote half may still consider the job blocked; resuming here would be
+    // duplicate execution. The bridged continuation that names this exact digest
+    // is what reopens it. Unbound gates keep the phase-1 local behaviour below.
   } else if (job.status === "WAITING_REVIEW" && job.review_gate) {
     // WRJI-001: a reviewer wait is a gate, not a terminal state. New MATERIAL
     // evidence reopens only this gate, carrying every unaffected check forward;
