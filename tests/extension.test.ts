@@ -755,6 +755,28 @@ test("studio_status projects the real phase and the actor it waits on", async ()
   assert.match(blocked.content[0]?.text ?? "", /phase: awaiting-owner · waiting on human/, "a blocker names the human, never a false completion");
 });
 
+test("studio_bridge is reachable and refuses honestly without an open gate", async () => {
+  const { dir } = tempRepo();
+  const harness = makeHarness();
+  registerStudio(harness.api);
+  const ctx = ctxFor(dir, harness);
+  await emit(harness, "before_agent_start", { type: "before_agent_start", prompt: PACKET, systemPrompt: "", systemPromptOptions: {} } as PiBeforeAgentStartEvent, ctx);
+
+  // The tool exists on the real surface: registration is half of "connected".
+  const tool = harness.tools.get("studio_bridge");
+  assert.ok(tool, "studio_bridge is registered");
+
+  const bind = await tool!.execute("b1", { action: "bind", job_id: "wrji-job-1", attempt_id: "1", repo: "acme/widget", reviewer: "reviewer-1" }, undefined, undefined, ctx);
+  assert.match(bind.content[0]?.text ?? "", /BRIDGE bind: refused — no open review gate to bind/, bind.content[0]?.text ?? "");
+
+  const message = await tool!.execute("b2", { action: "message", kind: "job/continuation.v1", payload: { jobId: "wrji-job-1", attemptId: "1" } }, undefined, undefined, ctx);
+  assert.match(message.content[0]?.text ?? "", /no Switchboard binding/, "unbound traffic is refused, not absorbed");
+
+  const bogus = await tool!.execute("b3", { action: "teleport" }, undefined, undefined, ctx);
+  assert.equal(bogus.isError, true, "an unknown action is refused");
+  assert.match(bogus.content[0]?.text ?? "", /must be bind, message, accept or reviewer_unavailable/);
+});
+
 test("studio_checkpoint records the live tree state on checks", async () => {
   const { dir } = tempRepo();
   const harness = makeHarness();

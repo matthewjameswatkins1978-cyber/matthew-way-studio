@@ -28,6 +28,7 @@ import { commitFiles, isProtectedBranch, liveDirtyPaths, repoFacts, verifyRemote
 import { assessBlockerAdmission, applyBlock, applyCheckpoint, applyComplete, applyCompletionRefused, applyHandoffWait, applyMemory, applyReviewWait, applyReviewWaitRecovery, evaluateCompletion, projectJobPhase, startMission, type BlockerInput } from "../src/mission.js";
 import { acknowledgeReview, importReviewComment, listPendingReviews, readPullRequest, readReviewDelivery } from "../src/review.js";
 import { describeCi, readCiState } from "../src/ci.js";
+import { applyBridgeMessage, applyReviewAcceptance, bindGate, handleReviewerUnavailable, type BridgeResult } from "../src/bridge.js";
 import { fetchIssueComments } from "../src/inbox.js";
 import { applyWake } from "../src/mission.js";
 import { nextPollDelayMs, type HandoffMsg } from "../src/sleepwake.js";
@@ -1170,6 +1171,70 @@ export function registerStudio(pi: PiApi): void {
       } catch (error) {
         return textResult(`Cannot enter review wait: ${error instanceof Error ? error.message : String(error)}`, undefined, true);
       }
+    },
+  });
+  pi.registerTool({
+    name: "studio_bridge",
+    label: "Studio bridge",
+    description:
+      "Connect this mission's review gate to a real Switchboard job and attempt, and fold inbound Switchboard typed outcomes into the gate. A message can never create evidence: a continuation only reopens the gate when its digest matches this ledger's own. Acceptance is a local reviewer decision bound to the current revision and evidence digest, consumed once, and it never completes a mission.",
+    promptSnippet: "Bind the review gate to a Switchboard job/attempt and apply typed outcomes received from the peer.",
+    promptGuidelines: [
+      "Bind once per gate: an identical bind is a no-op, and re-pointing an open gate at another attempt is refused.",
+      "A remote job/complete.v1 is not acceptance here. Approval arrives only through action=accept with the assigned reviewer, the current head and the held evidence digest.",
+      "Reassigning an unavailable reviewer is not approval; routing follows the assignment.",
+    ],
+    parameters: Type.Object({
+      action: Type.String({ description: "bind | message | accept | reviewer_unavailable" }),
+      job_id: Type.Optional(Type.String({ description: "Switchboard logical job id (bind)" })),
+      attempt_id: Type.Optional(Type.String({ description: "Switchboard attempt id (bind)" })),
+      repo: Type.Optional(Type.String({ description: "owner/repository (bind)" })),
+      reviewer: Type.Optional(Type.String({ description: "assigned reviewer session (bind | accept); replacement reviewer (reviewer_unavailable)" })),
+      kind: Type.Optional(Type.String({ description: "Switchboard message kind, e.g. job/continuation.v1 (message)" })),
+      payload: Type.Optional(Type.Any({ description: "The received payload object, exactly as the transport delivered it (message)" })),
+      decision: Type.Optional(Type.String({ description: "approve | changes_requested (accept)" })),
+      head_sha: Type.Optional(Type.String({ description: "Revision the reviewer decided on (accept)" })),
+      evidence_digest: Type.Optional(Type.String({ description: "Evidence digest the decision refers to (accept)" })),
+      reason: Type.Optional(Type.String({ description: "Why the reviewer is unavailable (reviewer_unavailable)" })),
+    }),
+    execute: async (_id, params, _signal, _update, ctx) => {
+      const rt = runtimeFor(ctx);
+      const job = jobOf(rt);
+      if (!job) return textResult("No active Studio mission to bridge.", undefined, true);
+      const action = (str(params["action"]) ?? "").trim();
+      let outcome: BridgeResult | undefined;
+      const res = runMutation(rt, ctx, `bridge ${action}`, (fresh) => {
+        if (action === "bind") {
+          outcome = bindGate(fresh, { job_id: str(params["job_id"]) ?? "", attempt_id: str(params["attempt_id"]) ?? "", repo: str(params["repo"]) ?? "", reviewer: str(params["reviewer"]) ?? "" });
+        } else if (action === "message") {
+          outcome = applyBridgeMessage(fresh, { kind: str(params["kind"]) ?? "", payload: (params["payload"] as Record<string, unknown>) ?? {} });
+        } else if (action === "accept") {
+          outcome = applyReviewAcceptance(fresh, {
+            decision: (str(params["decision"]) ?? "") === "changes_requested" ? "changes_requested" : "approve",
+            reviewer: str(params["reviewer"]) ?? "",
+            head_sha: str(params["head_sha"]) ?? "",
+            evidence_digest: str(params["evidence_digest"]) ?? "",
+          });
+        } else if (action === "reviewer_unavailable") {
+          outcome = handleReviewerUnavailable(fresh, { reason: str(params["reason"]) ?? "", replacement: str(params["reviewer"]) });
+        } else {
+          return undefined;
+        }
+        return outcome.job === fresh ? undefined : outcome.job;
+      });
+      if (!res.ok) return textResult(`Bridge ${action || "(no action)"} failed: ${res.reason ?? "refused"}`, undefined, true);
+      if (!outcome) {
+        return textResult(`Bridge action must be bind, message, accept or reviewer_unavailable; nothing was recorded.`, undefined, true);
+      }
+      const updated = res.job ?? job;
+      const result = outcome;
+      appendEvent(rt.location, "bridge", { job_id: updated.job_id, action, result: result.action });
+      const lines = [
+        `BRIDGE ${action}: ${result.action} — ${result.reason}`,
+        `status: ${updated.status}${updated.review_gate ? ` · gate ${updated.review_gate.gate_id.slice(0, 8)}` : ""}${updated.bridge ? ` · ${updated.bridge.job_id} attempt ${updated.bridge.attempt_id}` : ""}`,
+        `continuation: ${updated.continuation.allowed ? "allowed" : `stopped (${updated.continuation.reason})`}`,
+      ];
+      return textResult(lines.join("\n"), { job_id: updated.job_id, action, result: result.action, status: updated.status });
     },
   });
   pi.registerTool({
