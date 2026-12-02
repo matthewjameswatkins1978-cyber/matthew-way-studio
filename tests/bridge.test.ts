@@ -237,6 +237,56 @@ test("Studio may emit only non-approval kinds", () => {
   assert.match(forbidden.ok === false ? forbidden.reason : "", /does not claim completion or approval/);
 });
 
+test("routing identity follows a reviewer reassignment", () => {
+  // Peer replay defect: reassignment updated the assignment but not the routing
+  // identity, so every message for the NEW reviewer was refused while the
+  // unavailable reviewer still matched.
+  let job = bindGate(gatedMission(), { job_id: "wrji-job-1", attempt_id: "attempt-1", repo: "acme/widget", reviewer: "reviewer-1", now: NOW }).job;
+  job = applyCheckpoint(job, { head_sha: HEAD, checks: [{ name: "review response", status: "pass", accepts: [2], rev: HEAD }] });
+
+  const moved = handleReviewerUnavailable(job, { reason: "reviewer-1 endpoint parked", replacement: "reviewer-2", now: NOW });
+  assert.equal(moved.job.review_wait?.worker_session_id, "reviewer-2");
+  assert.equal(moved.job.bridge?.reviewer, "reviewer-2", "routing identity advanced with the assignment");
+  const out = bridgeEnvelope(moved.job, "job/continuation.v1");
+  assert.equal(out.ok && out.envelope.payload.reviewer, "reviewer-2", "emitted envelopes name the current reviewer");
+
+  // Evidence for the new reviewer advances the gate; the old one no longer does.
+  const toNew = applyBridgeMessage(moved.job, message(moved.job, "job/continuation.v1", { reviewer: "reviewer-2" }), NOW);
+  assert.equal(toNew.action, "reopened", toNew.reason);
+  const toOld = applyBridgeMessage(moved.job, message(moved.job, "job/continuation.v1", { reviewer: "reviewer-1" }), NOW);
+  assert.equal(toOld.action, "refused");
+  assert.match(toOld.reason, /addressed to reviewer-1/);
+
+  // Approval authority is still the assignment, not the routing identity.
+  const approval = applyReviewAcceptance(moved.job, { decision: "approve", reviewer: "reviewer-2", head_sha: HEAD, evidence_digest: evidenceDigest(moved.job), now: NOW });
+  assert.equal(approval.action, "accepted");
+});
+
+test("one attempt counter: a corroborated resume advances the binding", () => {
+  let job = bindGate(gatedMission(), { job_id: "wrji-job-1", attempt_id: "attempt-1", repo: "acme/widget", reviewer: "reviewer-1", now: NOW }).job;
+  job = applyCheckpoint(job, { head_sha: HEAD, checks: [{ name: "review response", status: "pass", accepts: [2], rev: HEAD }] });
+  const digest = evidenceDigest(job);
+
+  // The client re-dispatches on evidence: attempt 2 carries the new digest.
+  const resumed = applyBridgeMessage(job, message(job, "job/continuation.v1", { attemptId: "attempt-2", evidenceDigest: digest }), NOW);
+  assert.equal(resumed.action, "reopened", resumed.reason);
+  assert.equal(resumed.job.bridge?.attempt_id, "attempt-2", "the binding follows the evidenced re-dispatch");
+  job = resumed.job;
+
+  // The advanced attempt is now the current one; replay dedupes, it does not reopen again.
+  assert.equal(applyBridgeMessage(job, message(job, "job/continuation.v1", { attemptId: "attempt-2", evidenceDigest: digest }), NOW).action, "deduped");
+
+  // A different attempt may not advance anything with evidence we do not hold.
+  const fabricated = applyBridgeMessage(job, message(job, "job/continuation.v1", { attemptId: "attempt-3", evidenceDigest: "f".repeat(64) }), NOW);
+  assert.equal(fabricated.action, "refused");
+  assert.equal(fabricated.job.bridge?.attempt_id, "attempt-2", "a refusal never advances the binding");
+
+  // Informational kinds still require the exact current attempt.
+  const staleAck = applyBridgeMessage(job, message(job, "job/accepted.v1", { attemptId: "attempt-1" }), NOW);
+  assert.equal(staleAck.action, "refused");
+  assert.match(staleAck.reason, /stale or superseded/);
+});
+
 test("misaddressed evidence and reordered messages do not move the gate", () => {
   const bound = bindGate(gatedMission(), { job_id: "wrji-job-1", attempt_id: "attempt-1", repo: "acme/widget", reviewer: "reviewer-1", now: NOW });
   let job = applyCheckpoint(bound.job, {

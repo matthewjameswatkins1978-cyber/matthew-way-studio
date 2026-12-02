@@ -144,7 +144,15 @@ export function applyBridgeMessage(job: JobState, msg: BridgeMessage, now?: stri
   const gateId = typeof payload.gateId === "string" ? payload.gateId.toLowerCase() : "";
 
   if (jobId !== bridge.job_id) return refuse(job, `message is for job ${jobId || "(none)"}, this mission is bound to ${bridge.job_id}`);
-  if (attemptId !== bridge.attempt_id) return refuse(job, `message is for attempt ${attemptId || "(none)"}; attempt ${bridge.attempt_id} is current, so this is stale or superseded`);
+  // Attempt identity: informational kinds must cite the bound attempt exactly,
+  // because a stale attempt must never report progress for a resumed run. A
+  // continuation is the one kind that MAY advance it, and only when its evidence
+  // is corroborated below - that is the evidenced re-dispatch, and the binding
+  // follows it so both components keep one counter.
+  const attemptIsCurrent = attemptId === bridge.attempt_id;
+  if (!attemptIsCurrent && msg.kind !== "job/continuation.v1") {
+    return refuse(job, `message is for attempt ${attemptId || "(none)"}; attempt ${bridge.attempt_id} is current, so this is stale or superseded`);
+  }
   if (gateId && gateId !== bridge.gate_id) return refuse(job, "message names a different gate than the one open");
   const addressedTo = typeof payload.reviewer === "string" ? payload.reviewer : "";
   if (addressedTo && addressedTo !== bridge.reviewer) {
@@ -180,9 +188,18 @@ export function applyBridgeMessage(job: JobState, msg: BridgeMessage, now?: stri
 
   // job/continuation.v1 — the only kind that may resume work.
   if (!HEX64.test(claimedDigest)) return refuse(job, "continuation carries no usable evidence digest");
-  if (claimedDigest === job.review_gate.evidence_digest) return { job, action: "deduped", reason: "this evidence already opened the gate; nothing new" };
   const held = evidenceDigest(job);
-  if (claimedDigest !== held) return refuse(job, "continuation claims evidence this ledger does not hold; refusing fabricated progress");
+  if (!attemptIsCurrent) {
+    // Only an attempt bringing genuinely new, corroborated evidence may advance
+    // the binding. An older attempt carrying nothing new is stale, and saying so
+    // is more useful than absorbing it as a duplicate.
+    if (claimedDigest !== held || claimedDigest === job.review_gate.evidence_digest) {
+      return refuse(job, `message is for attempt ${attemptId || "(none)"}; attempt ${bridge.attempt_id} is current, so this is stale or superseded`);
+    }
+  } else {
+    if (claimedDigest === job.review_gate.evidence_digest) return { job, action: "deduped", reason: "this evidence already opened the gate; nothing new" };
+    if (claimedDigest !== held) return refuse(job, "continuation claims evidence this ledger does not hold; refusing fabricated progress");
+  }
   if (job.status !== "WAITING_REVIEW") return refuse(job, `gate is not open (mission is ${job.status}); continuation has nothing to reopen`);
 
   const reopened = applyTransition(job, "WORKING");
@@ -192,6 +209,10 @@ export function applyBridgeMessage(job: JobState, msg: BridgeMessage, now?: stri
       ...reopened,
       status: reopened.status,
       review_gate: { ...job.review_gate, evidence_digest: held },
+      // One counter across both halves: the corroborated resume IS the new
+      // dispatch, so the binding follows it. Without this the client's attempt 2
+      // would look stale to Studio forever after a resume.
+      bridge: { ...bridge, attempt_id: attemptId, evidence_digest: held },
       continuation: { ...job.continuation, allowed: true, runs: 0, unchanged_streak: 0, error_streak: 0, reason: `new material evidence from ${bridge.job_id} attempt ${attemptId} reopened gate ${bridge.gate_id.slice(0, 8)}` },
       progress: { ...job.progress, next_action: `re-enter the ${job.review_gate.dependency_key} gate with the corroborated evidence` },
       updated_at: at,
@@ -211,7 +232,16 @@ export function handleReviewerUnavailable(job: JobState, input: { reason: string
   if (job.status !== "WAITING_REVIEW") return refuse(job, `no open review gate (mission is ${job.status})`);
   if (input.replacement) {
     const moved = applyReviewerReassignment(job, { worker_session_id: input.replacement, reason: input.reason, now: input.now });
-    return { job: moved, action: "recorded", reason: `gate reassigned to ${input.replacement}; this is not approval` };
+    // Routing identity must follow the assignment. Leaving bridge.reviewer on the
+    // unavailable reviewer made reassignment and bounded routing mutually
+    // exclusive: every message for the NEW reviewer was refused while messages
+    // for the reviewer who had gone away still matched. Approval authority stays
+    // in review_wait.worker_session_id (applyReviewAcceptance checks that), so
+    // this advances where evidence is addressed, not who may approve.
+    const rerouted = moved.bridge && moved.bridge.reviewer !== input.replacement
+      ? { ...moved, bridge: { ...moved.bridge, reviewer: input.replacement }, updated_at: input.now ?? new Date().toISOString() }
+      : moved;
+    return { job: rerouted, action: "recorded", reason: `gate reassigned to ${input.replacement}; routing follows it and this is not approval` };
   }
   const at = input.now ?? new Date().toISOString();
   return {
