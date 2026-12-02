@@ -777,3 +777,32 @@ test("studio_checkpoint records the live tree state on checks", async () => {
   if (clean.kind !== "loaded") return;
   assert.equal(clean.job.evidence.checks[0]?.dirty, false, "a committed tree records clean evidence");
 });
+
+test("studio_complete surfaces non-blocking evidence notes in the receipt", async () => {
+  const { dir } = tempRepo();
+  const harness = makeHarness();
+  registerStudio(harness.api);
+  const ctx = ctxFor(dir, harness);
+  await emit(harness, "before_agent_start", { type: "before_agent_start", prompt: PACKET, systemPrompt: "", systemPromptOptions: {} } as PiBeforeAgentStartEvent, ctx);
+
+  execFileSync("git", ["checkout", "-b", "probe/notes"], { cwd: dir });
+  fs.writeFileSync(path.join(dir, "status.json"), `{"ok":true}\n`, "utf8");
+  execFileSync("git", ["add", "-A"], { cwd: dir });
+  execFileSync("git", ["commit", "-m", "feat: status file"], { cwd: dir });
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+
+  // Recorded without head_sha, so the check carries no revision binding.
+  await harness.tools.get("studio_checkpoint")!.execute("w1", { checks: [{ name: "npm test", status: "pass", accepts: [1, 2] }] }, undefined, undefined, ctx);
+  await harness.tools.get("studio_ship")!.execute("w2", { branch: "probe/notes" }, undefined, undefined, ctx);
+  const done = await harness.tools.get("studio_complete")!.execute(
+    "w3",
+    { outcome: "COMPLETE", summary: "notes packet delivered", head_sha: head, branch: "probe/notes", pushed_sha: head },
+    undefined,
+    undefined,
+    ctx,
+  );
+  const text = done.content[0]?.text ?? "";
+  assert.match(text, /RESULT: COMPLETE/, text.slice(0, 200));
+  assert.match(text, /EVIDENCE NOTES \(non-blocking\)/, "a computed warning must reach the operator");
+  assert.match(text, /carry no revision binding/, "the note says what is missing");
+});

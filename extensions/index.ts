@@ -1706,6 +1706,7 @@ export function registerStudio(pi: PiApi): void {
             "COMPLETE refused — fix the evidence, record the honest outcome (PARTIAL/FAILED), or block with studio_blocked.",
             "",
             ...gate.problems.map((p) => `- ${p}`),
+            ...(gate.warnings.length ? ["", "Also worth knowing (not blocking):", ...gate.warnings.map((w) => `- ${w}`)] : []),
             "",
             `push check: ${pushDetail}`,
             "",
@@ -1737,7 +1738,11 @@ export function registerStudio(pi: PiApi): void {
       });
       if (!completeRes.ok || !completeRes.job) return textResult(completeRes.reason ?? "refused", undefined, true);
       const finalJob: JobState = completeRes.job;
-      const receipt = finalJob.result?.receipt ?? renderReceipt(finalJob, facts, { push_verified: pushVerified });
+      const baseReceipt = finalJob.result?.receipt ?? renderReceipt(finalJob, facts, { push_verified: pushVerified });
+      // A warning that nobody reads is not a warning. Evidence recorded from an
+      // uncommitted tree, or with no revision binding, is legitimate to accept
+      // but the operator must see it in the same place as the receipt.
+      const receipt = gate.warnings.length ? `${baseReceipt}\n\nEVIDENCE NOTES (non-blocking):\n${gate.warnings.map((w) => `- ${w}`).join("\n")}` : baseReceipt;
       appendEvent(rt.location, "complete", { job_id: finalJob.job_id, outcome, sha: finalJob.repo.current_sha, push_verified: pushVerified === true });
       updateStatus(ctx, finalJob, rt.config);
       safeNotify(ctx, `studio: ${outcome} — ${finalJob.job_id}`, outcome === "COMPLETE" ? "info" : "warning");
