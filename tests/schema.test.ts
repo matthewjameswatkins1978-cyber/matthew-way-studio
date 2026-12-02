@@ -98,11 +98,27 @@ test("normalizeJob tolerates junk lists and coerces check statuses", () => {
   assert.equal(job.evidence.checks[1]?.status, "pass");
 });
 
-test("progressSignature changes only on observable progress", () => {
+test("progressSignature tracks recorded evidence, never prose", () => {
   const a = baseJob();
   assert.equal(a.rules.entries.some((r) => r.key === "friction.absorb-noise"), true);
-  const b: JobState = { ...a, progress: { ...a.progress, milestone: "ledger done" } };
-  assert.notEqual(progressSignature(a), progressSignature(b));
+  // Rewording milestone/next_action is prose, not progress. Counting it meant a
+  // turn that only edited its own words reset the bounded stop-loss, so the
+  // stall guard could never fire.
+  const reworded: JobState = { ...a, progress: { ...a.progress, milestone: "ledger done", next_action: "something else" } };
+  assert.equal(progressSignature(a), progressSignature(reworded), "prose is not progress");
   const c: JobState = { ...a, created_at: "2020-01-01T00:00:00Z" };
   assert.equal(progressSignature(a), progressSignature(c), "timestamps must not fake progress");
+  // A real evidence transition still counts, including fail -> pass on the same
+  // named check: counting checks.length alone missed that entirely.
+  const failing: JobState = {
+    ...a,
+    evidence: { ...a.evidence, checks: [{ name: "npm test", status: "fail", at: "2026-01-01T00:00:00Z" }] },
+  };
+  const passing: JobState = {
+    ...failing,
+    evidence: { ...failing.evidence, checks: [{ name: "npm test", status: "pass", at: "2026-01-01T00:00:00Z" }] },
+  };
+  assert.notEqual(progressSignature(failing), progressSignature(passing), "a verdict change is progress even at the same check count");
+  const committed: JobState = { ...a, evidence: { ...a.evidence, commits: ["b".repeat(40)] } };
+  assert.notEqual(progressSignature(a), progressSignature(committed), "a new commit is progress");
 });

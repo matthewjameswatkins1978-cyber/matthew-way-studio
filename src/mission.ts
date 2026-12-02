@@ -273,7 +273,7 @@ export interface CheckpointInput {
   human_confirmed?: number[];
   /** Small corrected assumption/crossed wire. Preserved without rewriting mission history. */
   reconciliation?: string;
-  checks?: { name: string; status: "pass" | "fail" | "skip"; detail?: string; accepts?: number[] }[];
+  checks?: { name: string; status: "pass" | "fail" | "skip"; detail?: string; accepts?: number[]; rev?: string; dirty?: boolean; observed_by?: "machine" | "model" }[];
   commits?: string[];
   pushed_shas?: string[];
   artifacts?: string[];
@@ -284,12 +284,27 @@ export interface CheckpointInput {
   decisions_loaded?: string[];
 }
 
-function mergeChecks(existing: CheckEvidence[], incoming: CheckpointInput["checks"]): CheckEvidence[] {
+function mergeChecks(existing: CheckEvidence[], incoming: CheckpointInput["checks"], rev?: string): CheckEvidence[] {
   if (!incoming?.length) return existing;
   const byName = new Map(existing.map((c) => [c.name, c]));
   const at = new Date().toISOString();
+  const boundRev = rev?.trim() ? rev.trim().toLowerCase() : undefined;
   for (const check of incoming) {
-    byName.set(check.name, { name: check.name, status: check.status, detail: check.detail, at, accepts: check.accepts });
+    byName.set(check.name, {
+      name: check.name,
+      status: check.status,
+      detail: check.detail,
+      at,
+      accepts: check.accepts,
+      // Bind the observation to the tree it actually ran against. An explicit
+      // per-check rev wins; otherwise the revision declared with the same
+      // checkpoint is bound. The ledger's cached repo.current_sha is NOT used:
+      // it lags the real tree whenever commits happen between checkpoints, and
+      // binding to it would manufacture false staleness.
+      rev: check.rev?.trim() ? check.rev.trim().toLowerCase() : boundRev,
+      dirty: typeof check.dirty === "boolean" ? check.dirty : undefined,
+      observed_by: check.observed_by,
+    });
   }
   // Keep the ledger compact: newest result per named check, capped.
   return [...byName.values()].slice(-40);
@@ -327,7 +342,7 @@ export function applyCheckpoint(job: JobState, input: CheckpointInput, opts: { r
       reconciliations: appendReconciliation(job.progress.reconciliations, input.reconciliation),
     },
     evidence: {
-      checks: mergeChecks(job.evidence.checks, input.checks),
+      checks: mergeChecks(job.evidence.checks, input.checks, input.head_sha),
       commits: uniqueCap(job.evidence.commits, input.commits, 60),
       pushed_shas: uniqueCap(job.evidence.pushed_shas, input.pushed_shas, 60),
       artifacts: uniqueCap(job.evidence.artifacts, input.artifacts, 40),
@@ -441,8 +456,9 @@ export function evaluateCompletion(
   job: JobState,
   input: CompleteInput,
   opts: { dirty?: boolean } = {},
-): { ok: boolean; problems: string[]; reaffirm: boolean } {
+): { ok: boolean; problems: string[]; warnings: string[]; reaffirm: boolean } {
   const problems: string[] = [];
+  const warnings: string[] = [];
   const reaffirm = terminalStatus(job.status) && job.status === input.outcome && job.result?.summary === input.summary.trim();
   if (terminalStatus(job.status) && !reaffirm) {
     // Re-declaring a different outcome over a terminal mission needs a resume first.
@@ -492,12 +508,29 @@ export function evaluateCompletion(
         problems.push("push not verified: run studio_ship (which verifies) or re-check the remote SHA for the final revision");
       }
     }
+    // Evidence binding: a passing check is evidence only for the revision it
+    // actually ran against. Carrying a green result across a later tree change
+    // is the stale-green defect this mission exists to remove.
+    if (head) {
+      const stale = job.evidence.checks.filter((c) => c.status === "pass" && c.rev && c.rev.toLowerCase() !== head);
+      if (stale.length > 0) {
+        problems.push(
+          `evidence recorded at a different revision than ${head.slice(0, 10)}: ${stale.map((c) => c.name).join(", ")} — re-run those checks against the final tree`,
+        );
+      }
+      const unbound = job.evidence.checks.filter((c) => c.status === "pass" && !c.rev);
+      if (unbound.length > 0) {
+        warnings.push(
+          `${unbound.length} passing check(s) carry no revision binding (legacy record): ${unbound.map((c) => c.name).join(", ")} — re-record them to bind evidence to the tested tree`,
+        );
+      }
+    }
     if (opts.dirty) problems.push("worktree is dirty: commit or reconcile the unexpected changes before COMPLETE");
     const failed = job.evidence.checks.filter((c) => c.status === "fail");
     if (failed.length > 0) problems.push(`failing checks: ${failed.map((c) => `${c.name}(${c.detail ?? "no detail"})`).join(", ")}`);
   }
   if (!input.summary.trim()) problems.push("summary is required");
-  return { ok: problems.length === 0, problems, reaffirm };
+  return { ok: problems.length === 0, problems, warnings, reaffirm };
 }
 
 export function applyComplete(job: JobState, input: CompleteInput, receipt: string): JobState {

@@ -49,6 +49,12 @@ export interface CheckEvidence {
   status: "pass" | "fail" | "skip";
   detail?: string;
   at: string;
+  /** Revision the check was actually observed against. Stale evidence never covers a newer tree. */
+  rev?: string;
+  /** Whether the working tree was dirty when the check ran. */
+  dirty?: boolean;
+  /** Who produced the observation: the harness ("machine") or the model's own report ("model"). */
+  observed_by?: "machine" | "model";
   /**
    * 1-based acceptance items this check evidences. COMPLETE requires every
    * acceptance item to be covered by at least one passing check.
@@ -381,6 +387,9 @@ export function normalizeJob(raw: unknown): JobState {
               detail: typeof c.detail === "string" ? c.detail : undefined,
               at: typeof c.at === "string" ? c.at : now,
               accepts: clampAccepts(c.accepts),
+              rev: typeof c.rev === "string" && /^[0-9a-f]{7,40}$/i.test(c.rev) ? c.rev.toLowerCase() : undefined,
+              dirty: typeof c.dirty === "boolean" ? c.dirty : undefined,
+              observed_by: c.observed_by === "machine" ? "machine" : c.observed_by === "model" ? "model" : undefined,
             }))
         : [],
       commits: strList(evidence.commits),
@@ -489,12 +498,24 @@ export function newJob(input: {
  * continuation actually moved the mission. Deterministic and cheap.
  */
 export function progressSignature(job: JobState): string {
+  // Evidence transition only: prose is not progress. Two defects made this
+  // signature lie. Counting checks.length meant re-running the same named check
+  // and changing fail -> pass left it unchanged, so real progress looked like a
+  // stall. Including milestone/next_action wording meant an agent that merely
+  // reworded its own prose counted as measurable progress, so the bounded
+  // stop-loss in continuation.ts could never fire. The identity of recorded
+  // evidence is the only part the runtime can actually observe.
+  const checks = job.evidence.checks
+    .map((c) => `${c.name}:${c.status}:${(c.accepts ?? []).join(",")}:@${c.rev ?? ""}`)
+    .sort()
+    .join(";");
   return [
+    job.status,
     job.repo.current_sha,
-    job.progress.milestone,
-    job.progress.next_action.slice(0, 120),
-    job.evidence.checks.length,
-    job.evidence.commits.length,
+    checks,
+    job.evidence.commits.join(","),
+    job.evidence.pushed_shas.join(","),
+    job.evidence.artifacts.length,
     job.progress.reconciliations.length,
   ].join("|");
 }
