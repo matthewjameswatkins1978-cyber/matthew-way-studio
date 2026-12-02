@@ -5,7 +5,7 @@
  * and the whole state machine is testable without a running agent.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   SCHEMA_VERSION,
   applyTransition,
@@ -33,6 +33,93 @@ export interface BlockerInput {
 export function blockerSignature(input: BlockerInput): string {
   const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 200);
   return `${input.kind}::${norm(input.exact_human_need)}::${norm(input.resume_condition)}`;
+}
+
+/**
+ * Digest of the MATERIAL evidence only. Prose, timestamps and lifecycle status
+ * are excluded deliberately: a gate reopens when something the repository can
+ * verify changed, not when the agent reworded its own summary.
+ */
+export function evidenceDigest(job: JobState): string {
+  const checks = job.evidence.checks
+    .map((c) => `${c.name}:${c.status}:${(c.accepts ?? []).join(",")}:@${c.rev ?? ""}`)
+    .sort()
+    .join(";");
+  const material = [
+    job.repo.current_sha.toLowerCase(),
+    checks,
+    job.evidence.commits.map((c) => c.toLowerCase()).join(","),
+    job.evidence.pushed_shas.map((c) => c.toLowerCase()).join(","),
+    job.evidence.artifacts.join(","),
+  ].join("|");
+  return createHash("sha256").update(material).digest("hex");
+}
+
+/** Stable gate identity: same job + attempt + dependency + revision => same gate. */
+export function reviewGateId(job: JobState, dependencyKey: string, headSha: string): string {
+  return createHash("sha256")
+    .update(`${job.job_id}|${job.progress.attempts}|${dependencyKey}|${headSha.toLowerCase()}|${job.repo.branch}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/** 1-based acceptance items covered by a passing check, by the gate's own rule. */
+export function coveredAcceptance(job: JobState): Set<number> {
+  const covered = new Set<number>();
+  for (const check of job.evidence.checks) {
+    if (check.status !== "pass") continue;
+    for (const index of check.accepts ?? []) covered.add(index);
+  }
+  return covered;
+}
+
+export type JobPhase = "working" | "awaiting-owner" | "review-ready" | "ready-to-release" | "complete" | "partial" | "failed";
+
+export interface JobProjection {
+  phase: JobPhase;
+  /** Who the mission is actually waiting on right now. */
+  actor: string;
+  revision: string;
+  latest_evidence: string;
+  next_action: string;
+  gate_id?: string;
+  dependency_key?: string;
+}
+
+/**
+ * Explicit current-phase projection. "Review ready" and "ready to release" are
+ * different states with different actors: a reviewer decides, a release
+ * operator acts on an already-approved revision. Merging them was how a parked
+ * reviewer and a pending release looked identical.
+ */
+export function projectJobPhase(job: JobState): JobProjection {
+  const revision = job.repo.current_sha ? job.repo.current_sha.slice(0, 10) : "unknown";
+  const passed = job.evidence.checks.filter((c) => c.status === "pass");
+  const last = passed[passed.length - 1];
+  const latest_evidence = last ? `${last.name}${last.detail ? ` (${last.detail})` : ""}` : "none recorded";
+  const base = { revision, latest_evidence, next_action: job.progress.next_action };
+
+  if (job.status === "COMPLETE") return { phase: "complete", actor: "none", ...base };
+  if (job.status === "PARTIAL") return { phase: "partial", actor: "none", ...base };
+  if (job.status === "FAILED") return { phase: "failed", actor: "none", ...base };
+  if (job.status === "NEEDS_HUMAN") {
+    return { phase: "awaiting-owner", actor: "human", ...base };
+  }
+  if (job.status === "WAITING_REVIEW" && job.review_wait) {
+    // A request for approval is not approval. Studio has no independently
+    // verified release receipt, so it must not project release authority here.
+    return {
+      phase: "review-ready",
+      actor: `reviewer ${job.review_wait.worker_session_id}`,
+      gate_id: job.review_gate?.gate_id,
+      dependency_key: job.review_gate?.dependency_key ?? "review",
+      ...base,
+    };
+  }
+  if (job.status === "WAITING_HANDOFF" && job.handoff_wait) {
+    return { phase: "review-ready", actor: `handoff peer ${job.handoff_wait.role}`, ...base };
+  }
+  return { phase: "working", actor: "pi", ...base };
 }
 
 const DIRECT_HUMAN_KINDS = new Set<BlockerKind>([
@@ -131,14 +218,44 @@ export interface ReviewWaitInput {
   head_sha: string;
   worker_session_id: string;
   requested_review: "general" | "approval" | "correction";
+  /** What this gate waits on. Defaults to "review". */
+  dependency_key?: string;
+  /** Evidence that must exist before the gate can pass. */
+  required_evidence?: string[];
   requested_at?: string;
 }
 
 /** Enter a durable reviewer wait only when every identity matches this job. */
 export function applyReviewWait(job: JobState, input: ReviewWaitInput): JobState {
+  const dependency_key = (input.dependency_key ?? "").trim() || "review";
+  const required_evidence = [...new Set((input.required_evidence ?? []).map((e) => e.trim()).filter((e) => e.length > 0))];
+  const digest = evidenceDigest(job);
+  const gateId = reviewGateId(job, dependency_key, input.head_sha);
   if (job.status === "WAITING_REVIEW") {
     const current = job.review_wait;
-    if (current && current.repository === input.repository && current.pull_request === input.pull_request && current.head_sha.toLowerCase() === input.head_sha.toLowerCase() && current.worker_session_id === input.worker_session_id) return job;
+    const sameTarget =
+      current !== undefined &&
+      current.repository === input.repository &&
+      current.pull_request === input.pull_request &&
+      current.head_sha.toLowerCase() === input.head_sha.toLowerCase() &&
+      current.worker_session_id === input.worker_session_id;
+    if (sameTarget) {
+      const existing = job.review_gate;
+      // Legacy wait with no gate: adopt the identity instead of failing.
+      if (!existing) {
+        return {
+          ...job,
+          review_gate: { gate_id: gateId, dependency_key, required_evidence, evidence_digest: digest, entered_at: current.requested_at },
+          updated_at: new Date().toISOString(),
+        };
+      }
+      // Same gate, same material evidence: deduped. Nothing is re-sent or re-recorded.
+      if (existing.gate_id === gateId && existing.evidence_digest === digest) return job;
+      // Same gate, new material evidence: record it so identical replays dedupe.
+      if (existing.gate_id === gateId) {
+        return { ...job, review_gate: { ...existing, evidence_digest: digest, required_evidence }, updated_at: new Date().toISOString() };
+      }
+    }
     throw new Error("a different reviewer wait is already active for this mission");
   }
   if (job.status !== "WORKING") throw new Error(`cannot wait for review while mission is ${job.status}`);
@@ -151,8 +268,9 @@ export function applyReviewWait(job: JobState, input: ReviewWaitInput): JobState
     ...transitioned,
     status: "WAITING_REVIEW",
     review_wait: { ...input, job_id: job.job_id, requested_at: now },
+    review_gate: { gate_id: gateId, dependency_key, required_evidence, evidence_digest: digest, entered_at: now },
     blocker: undefined,
-    continuation: { ...job.continuation, allowed: false, reason: "waiting for reviewer decision" },
+    continuation: { ...job.continuation, allowed: false, reason: `waiting for gate ${dependency_key}` },
     updated_at: now,
   };
 }
@@ -259,6 +377,38 @@ export function applyReviewWaitRecovery(
   };
 }
 
+/**
+ * Reassign an open review gate to a different reviewer session when the
+ * assigned one is unavailable. This is NOT an approval and does not close the
+ * gate: status stays WAITING_REVIEW, the evidence digest is unchanged, and the
+ * previous reviewer is preserved for provenance. Reassigning to the same
+ * reviewer is a no-op, so a retried reconciliation cannot thrash the record.
+ */
+export function applyReviewerReassignment(
+  job: JobState,
+  input: { worker_session_id: string; reason: string; now?: string },
+): JobState {
+  if (job.status !== "WAITING_REVIEW" || !job.review_wait) throw new Error("no active review gate to reassign");
+  const to = input.worker_session_id.trim();
+  if (!to) throw new Error("reassignment needs the replacement reviewer session id");
+  if (!input.reason.trim()) throw new Error("reassignment needs a recorded reason");
+  if (to === job.review_wait.worker_session_id) return job;
+  const now = input.now ?? new Date().toISOString();
+  return {
+    ...job,
+    review_wait: { ...job.review_wait, worker_session_id: to },
+    progress: {
+      ...job.progress,
+      reconciliations: [
+        ...job.progress.reconciliations,
+        { at: now, note: `reviewer reassigned from ${job.review_wait.worker_session_id} to ${to}: ${input.reason.trim()}` },
+      ].slice(-20),
+    },
+    continuation: { ...job.continuation, allowed: false, reason: `waiting for reviewer ${to}` },
+    updated_at: now,
+  };
+}
+
 export interface CheckpointInput {
   milestone?: string;
   next_action?: string;
@@ -273,7 +423,7 @@ export interface CheckpointInput {
   human_confirmed?: number[];
   /** Small corrected assumption/crossed wire. Preserved without rewriting mission history. */
   reconciliation?: string;
-  checks?: { name: string; status: "pass" | "fail" | "skip"; detail?: string; accepts?: number[] }[];
+  checks?: { name: string; status: "pass" | "fail" | "skip" | "pending"; detail?: string; accepts?: number[]; rev?: string; dirty?: boolean; observed_by?: "machine" | "model" }[];
   commits?: string[];
   pushed_shas?: string[];
   artifacts?: string[];
@@ -284,12 +434,31 @@ export interface CheckpointInput {
   decisions_loaded?: string[];
 }
 
-function mergeChecks(existing: CheckEvidence[], incoming: CheckpointInput["checks"]): CheckEvidence[] {
+function mergeChecks(existing: CheckEvidence[], incoming: CheckpointInput["checks"], rev?: string, liveDirty?: boolean): CheckEvidence[] {
   if (!incoming?.length) return existing;
   const byName = new Map(existing.map((c) => [c.name, c]));
   const at = new Date().toISOString();
+  const boundRev = rev?.trim() ? rev.trim().toLowerCase() : undefined;
   for (const check of incoming) {
-    byName.set(check.name, { name: check.name, status: check.status, detail: check.detail, at, accepts: check.accepts });
+    byName.set(check.name, {
+      name: check.name,
+      status: check.status,
+      detail: check.detail,
+      at,
+      accepts: check.accepts,
+      // Bind the observation to the tree it actually ran against. An explicit
+      // per-check rev wins; otherwise the revision declared with the same
+      // checkpoint is bound. The ledger's cached repo.current_sha is NOT used:
+      // it lags the real tree whenever commits happen between checkpoints, and
+      // binding to it would manufacture false staleness.
+      rev: check.rev?.trim() ? check.rev.trim().toLowerCase() : boundRev,
+      // A check recorded while the tree had uncommitted changes did not test the
+      // committed bytes. The caller may declare it per check; otherwise the
+      // live git state at checkpoint time is recorded instead of leaving it
+      // unknown, which is what made dirty evidence indistinguishable from clean.
+      dirty: typeof check.dirty === "boolean" ? check.dirty : liveDirty,
+      observed_by: check.observed_by,
+    });
   }
   // Keep the ledger compact: newest result per named check, capped.
   return [...byName.values()].slice(-40);
@@ -316,7 +485,7 @@ function appendReconciliation(
  * mission back to WORKING from inside a turn, so `NEEDS_HUMAN -> WORKING` stays
  * a real, tested edge.
  */
-export function applyCheckpoint(job: JobState, input: CheckpointInput, opts: { resumeEdge?: boolean } = {}): JobState {
+export function applyCheckpoint(job: JobState, input: CheckpointInput, opts: { resumeEdge?: boolean; liveDirty?: boolean } = {}): JobState {
   const next: JobState = {
     ...job,
     progress: {
@@ -327,7 +496,7 @@ export function applyCheckpoint(job: JobState, input: CheckpointInput, opts: { r
       reconciliations: appendReconciliation(job.progress.reconciliations, input.reconciliation),
     },
     evidence: {
-      checks: mergeChecks(job.evidence.checks, input.checks),
+      checks: mergeChecks(job.evidence.checks, input.checks, input.head_sha, opts.liveDirty),
       commits: uniqueCap(job.evidence.commits, input.commits, 60),
       pushed_shas: uniqueCap(job.evidence.pushed_shas, input.pushed_shas, 60),
       artifacts: uniqueCap(job.evidence.artifacts, input.artifacts, 40),
@@ -374,6 +543,25 @@ export function applyCheckpoint(job: JobState, input: CheckpointInput, opts: { r
   } else if (terminalStatus(job.status)) {
     // Recording evidence against a closed mission is allowed; reopening is not.
     next.continuation = { ...next.continuation, allowed: false };
+  } else if (job.status === "WAITING_REVIEW" && job.review_gate) {
+    // WRJI-001: a reviewer wait is a gate, not a terminal state. New MATERIAL
+    // evidence reopens only this gate, carrying every unaffected check forward;
+    // identical evidence is deduped and prose never reopens anything.
+    const digest = evidenceDigest(next);
+    if (digest !== job.review_gate.evidence_digest) {
+      const reopened = applyTransition(job, "WORKING");
+      next.status = reopened.status;
+      next.review_gate = { ...job.review_gate, evidence_digest: digest };
+      next.continuation = {
+        ...next.continuation,
+        runs: 0,
+        unchanged_streak: 0,
+        error_streak: 0,
+        allowed: true,
+        reason: `material evidence reopened gate ${job.review_gate.dependency_key} (${job.review_gate.gate_id.slice(0, 8)})`,
+      };
+      next.progress = { ...next.progress, next_action: `re-enter the ${job.review_gate.dependency_key} gate with the new evidence` };
+    }
   }
   return next;
 }
@@ -441,8 +629,9 @@ export function evaluateCompletion(
   job: JobState,
   input: CompleteInput,
   opts: { dirty?: boolean } = {},
-): { ok: boolean; problems: string[]; reaffirm: boolean } {
+): { ok: boolean; problems: string[]; warnings: string[]; reaffirm: boolean } {
   const problems: string[] = [];
+  const warnings: string[] = [];
   const reaffirm = terminalStatus(job.status) && job.status === input.outcome && job.result?.summary === input.summary.trim();
   if (terminalStatus(job.status) && !reaffirm) {
     // Re-declaring a different outcome over a terminal mission needs a resume first.
@@ -492,12 +681,40 @@ export function evaluateCompletion(
         problems.push("push not verified: run studio_ship (which verifies) or re-check the remote SHA for the final revision");
       }
     }
+    // Evidence binding: a passing check is evidence only for the revision it
+    // actually ran against. Carrying a green result across a later tree change
+    // is the stale-green defect this mission exists to remove.
+    if (head) {
+      const stale = job.evidence.checks.filter((c) => c.status === "pass" && c.rev && c.rev.toLowerCase() !== head);
+      if (stale.length > 0) {
+        problems.push(
+          `evidence recorded at a different revision than ${head.slice(0, 10)}: ${stale.map((c) => c.name).join(", ")} — re-run those checks against the final tree`,
+        );
+      }
+      const unbound = job.evidence.checks.filter((c) => c.status === "pass" && !c.rev);
+      if (unbound.length > 0) {
+        warnings.push(
+          `${unbound.length} passing check(s) carry no revision binding (legacy record): ${unbound.map((c) => c.name).join(", ")} — re-record them to bind evidence to the tested tree`,
+        );
+      }
+    }
+    const pending = job.evidence.checks.filter((c) => c.status === "pending");
+    if (pending.length > 0) {
+      problems.push(`checks still pending: ${pending.map((c) => c.name).join(", ")} — a queued or running check is not green; wait for the actual result before COMPLETE`);
+    }
+    // A failed check is already a problem above; skipped checks cover nothing.
+    const dirtyEvidence = job.evidence.checks.filter((c) => c.status === "pass" && c.dirty === true);
+    if (dirtyEvidence.length > 0) {
+      warnings.push(
+        `${dirtyEvidence.length} passing check(s) ran against an uncommitted tree: ${dirtyEvidence.map((c) => c.name).join(", ")} — the tested bytes may differ from the final revision; re-record them from a clean tree if that matters`,
+      );
+    }
     if (opts.dirty) problems.push("worktree is dirty: commit or reconcile the unexpected changes before COMPLETE");
     const failed = job.evidence.checks.filter((c) => c.status === "fail");
     if (failed.length > 0) problems.push(`failing checks: ${failed.map((c) => `${c.name}(${c.detail ?? "no detail"})`).join(", ")}`);
   }
   if (!input.summary.trim()) problems.push("summary is required");
-  return { ok: problems.length === 0, problems, reaffirm };
+  return { ok: problems.length === 0, problems, warnings, reaffirm };
 }
 
 export function applyComplete(job: JobState, input: CompleteInput, receipt: string): JobState {

@@ -132,8 +132,18 @@ function buildContinuationInstruction(job: JobState, cont: JobContinuation, prog
   return lines.join("\n");
 }
 
+/**
+ * Acceptance items still open, by the SAME rule the completion gate uses: a
+ * passing check covers the 1-based indexes in `accepts`, never a substring of
+ * the acceptance prose. The old name-text heuristic could tell the agent to
+ * redo work the gate had already accepted, or omit an item the gate would
+ * refuse, so the continuation instruction disagreed with the real gate.
+ */
 function remainingAcceptance(job: JobState): string[] {
-  const passed = new Set(job.evidence.checks.filter((c) => c.status === "pass").map((c) => c.name));
-  if (passed.size === 0) return [];
-  return job.acceptance.filter((a) => ![...passed].some((name) => a.toLowerCase().includes(name.toLowerCase())));
+  const covered = new Set<number>();
+  for (const check of job.evidence.checks) {
+    if (check.status !== "pass") continue;
+    for (const index of check.accepts ?? []) covered.add(index);
+  }
+  return job.acceptance.filter((_, i) => !covered.has(i + 1));
 }

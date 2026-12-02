@@ -25,8 +25,9 @@ import { adoptLegacyJob, appendEvent, claimIsAbandoned, claimIsForeign, readJob,
 import { decideContinuation } from "../src/continuation.js";
 import { loadConfig, type StudioConfig } from "../src/config.js";
 import { commitFiles, isProtectedBranch, liveDirtyPaths, repoFacts, verifyRemoteSha, pushAndVerify, canonicalRepo, type RepoFacts } from "../src/git.js";
-import { assessBlockerAdmission, applyBlock, applyCheckpoint, applyComplete, applyCompletionRefused, applyHandoffWait, applyMemory, applyReviewWait, applyReviewWaitRecovery, evaluateCompletion, startMission, type BlockerInput } from "../src/mission.js";
+import { assessBlockerAdmission, applyBlock, applyCheckpoint, applyComplete, applyCompletionRefused, applyHandoffWait, applyMemory, applyReviewWait, applyReviewWaitRecovery, evaluateCompletion, projectJobPhase, startMission, type BlockerInput } from "../src/mission.js";
 import { acknowledgeReview, importReviewComment, listPendingReviews, readPullRequest, readReviewDelivery } from "../src/review.js";
+import { describeCi, readCiState } from "../src/ci.js";
 import { fetchIssueComments } from "../src/inbox.js";
 import { applyWake } from "../src/mission.js";
 import { nextPollDelayMs, type HandoffMsg } from "../src/sleepwake.js";
@@ -35,7 +36,7 @@ import { readHeartbeat } from "../src/workshop.js";
 import { discoverLanternTools, lanternContextResult, readSnapshot } from "../src/lantern.js";
 import { isSubstantivePacket, classifyInstruction, detectControlIntent, detectLegacyAdoptionIntent, detectReviewRecoveryIntent, explicitMissionResume, looksLikeResumeAttempt } from "../src/packet.js";
 import { renderMissionBrief, renderNeedsHuman, renderReceipt } from "../src/receipt.js";
-import { canTransition, progressSignature, terminalStatus, type BlockerKind, type JobState } from "../src/schema.js";
+import { canTransition, coerceCheckStatus, progressSignature, terminalStatus, type BlockerKind, type JobState } from "../src/schema.js";
 import { renderRuleSnapshot } from "../src/rules.js";
 import { rolePreferenceSection } from "../src/roles.js";
 import { requestsExecutionHold } from "../src/authority.js";
@@ -1120,10 +1121,28 @@ export function registerStudio(pi: PiApi): void {
       if (pr.branch !== rt.facts.branch || pr.head_sha !== rt.facts.head_sha || pr.branch !== job.repo.branch || pr.head_sha !== job.repo.current_sha) {
         return textResult(`Cannot enter review wait: live PR ${pr.branch}@${pr.head_sha.slice(0, 12)} does not exactly match mission checkout ${rt.facts.branch}@${rt.facts.head_sha.slice(0, 12)}. Checkpoint or reconcile the current head first.`, undefined, true);
       }
+      // Read the actual CI state for this exact revision. It is recorded as
+      // machine evidence with no acceptance claim, and read BEFORE the gate
+      // opens, so the gate's evidence digest already includes it and a pending
+      // or failed run can never be mistaken for green.
+      const ci = readCiState(repository, pr.head_sha, rt.location.repoRoot ?? ctx.cwd);
       try {
         let rewaited = true;
         const waitRes = runMutation(rt, ctx, "place in review wait", (fresh) => {
-          const waiting = applyReviewWait(fresh, {
+          const withCi = ci.ok
+            ? applyCheckpoint(fresh, {
+                checks: [
+                  {
+                    name: `ci: ${repository}@${pr.head_sha.slice(0, 7)}`,
+                    status: ci.outcome,
+                    detail: describeCi(ci.checks).slice(0, 200),
+                    rev: pr.head_sha,
+                    observed_by: "machine",
+                  },
+                ],
+              })
+            : fresh;
+          const waiting = applyReviewWait(withCi, {
             repository,
             pull_request: pr.number,
             url: pr.url,
@@ -1146,7 +1165,8 @@ export function registerStudio(pi: PiApi): void {
           safeNotify(ctx, `studio: waiting for review · PR #${pr.number} @ ${pr.head_sha.slice(0, 7)}`, "info");
         }
         updateStatus(ctx, waiting, rt.config);
-        return textResult(`WAITING_REVIEW: ${repository} PR #${pr.number} ${pr.branch}@${pr.head_sha}. Automatic continuation is stopped until an authorized decision is validated.`, { job_id: waiting.job_id, worker_session_id: sessionId, repository, pull_request: pr.number, head_sha: pr.head_sha });
+        const ciLine = ci.ok ? ` CI: ${ci.outcome} (${describeCi(ci.checks)}).` : ` CI not read: ${ci.reason}.`;
+        return textResult(`WAITING_REVIEW: ${repository} PR #${pr.number} ${pr.branch}@${pr.head_sha}.${ciLine} Automatic continuation is stopped until an authorized decision is validated.`, { job_id: waiting.job_id, worker_session_id: sessionId, repository, pull_request: pr.number, head_sha: pr.head_sha, ci: ci.ok ? ci.outcome : "unavailable" });
       } catch (error) {
         return textResult(`Cannot enter review wait: ${error instanceof Error ? error.message : String(error)}`, undefined, true);
       }
@@ -1296,6 +1316,9 @@ export function registerStudio(pi: PiApi): void {
             accepts: Type.Optional(
               Type.Array(Type.Integer({ minimum: 1 }), { description: "1-based acceptance items this check evidences (see studio_status)" }),
             ),
+            rev: Type.Optional(Type.String({ description: "Revision the check actually ran against. Bound automatically when head_sha is supplied; a check bound to an older revision can never complete a newer tree." })),
+            dirty: Type.Optional(Type.Boolean({ description: "Whether the tree was uncommitted when the check ran. Recorded from live git status when omitted." })),
+            observed_by: Type.Optional(Type.String({ description: "machine | model — who produced the observation. Defaults to unspecified." })),
           }),
           { description: "Machine checks actually run during this mission" },
         ),
@@ -1337,6 +1360,11 @@ export function registerStudio(pi: PiApi): void {
         rebindRoot = probe.root;
       }
       const checks = parseChecks(params["checks"]);
+      // Record what git actually says about the tree at checkpoint time. Evidence
+      // taken from a dirty tree is not evidence about the committed bytes, and
+      // leaving that unknown made the two indistinguishable.
+      const missionRoot = rebindRoot ?? job.repo.root;
+      const liveDirty = missionRoot ? liveDirtyPaths(missionRoot, 200).length > 0 : undefined;
       const humanConfirmed = Array.isArray(params["human_confirmed"])
         ? [...new Set(params["human_confirmed"].filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1))].slice(0, 32)
         : [];
@@ -1368,7 +1396,7 @@ export function registerStudio(pi: PiApi): void {
           lantern: lanternStatus(str(params["lantern"])),
           lantern_refs: strArray(params["lantern_refs"]),
           decisions_loaded: strArray(params["decisions_loaded"]),
-        }, { resumeEdge: stateFor(ctx).humanSinceBlock });
+        }, { resumeEdge: stateFor(ctx).humanSinceBlock, liveDirty });
       });
       if (!checkpointRes.ok || !checkpointRes.job) return textResult(checkpointRes.reason ?? "refused", { job_id: job.job_id, detached: true }, true);
       const updated = checkpointRes.job;
@@ -1698,6 +1726,7 @@ export function registerStudio(pi: PiApi): void {
             "COMPLETE refused — fix the evidence, record the honest outcome (PARTIAL/FAILED), or block with studio_blocked.",
             "",
             ...gate.problems.map((p) => `- ${p}`),
+            ...(gate.warnings.length ? ["", "Also worth knowing (not blocking):", ...gate.warnings.map((w) => `- ${w}`)] : []),
             "",
             `push check: ${pushDetail}`,
             "",
@@ -1729,7 +1758,11 @@ export function registerStudio(pi: PiApi): void {
       });
       if (!completeRes.ok || !completeRes.job) return textResult(completeRes.reason ?? "refused", undefined, true);
       const finalJob: JobState = completeRes.job;
-      const receipt = finalJob.result?.receipt ?? renderReceipt(finalJob, facts, { push_verified: pushVerified });
+      const baseReceipt = finalJob.result?.receipt ?? renderReceipt(finalJob, facts, { push_verified: pushVerified });
+      // A warning that nobody reads is not a warning. Evidence recorded from an
+      // uncommitted tree, or with no revision binding, is legitimate to accept
+      // but the operator must see it in the same place as the receipt.
+      const receipt = gate.warnings.length ? `${baseReceipt}\n\nEVIDENCE NOTES (non-blocking):\n${gate.warnings.map((w) => `- ${w}`).join("\n")}` : baseReceipt;
       appendEvent(rt.location, "complete", { job_id: finalJob.job_id, outcome, sha: finalJob.repo.current_sha, push_verified: pushVerified === true });
       updateStatus(ctx, finalJob, rt.config);
       safeNotify(ctx, `studio: ${outcome} — ${finalJob.job_id}`, outcome === "COMPLETE" ? "info" : "warning");
@@ -1773,8 +1806,10 @@ export function registerStudio(pi: PiApi): void {
       const passed = job.evidence.checks.filter((c) => c.status === "pass").length;
       const inbox = job.status === "WAITING_REVIEW" && rt.location.workerId ? listPendingReviews(rt.location) : [];
       const parkedHistory = listJobSnapshots(rt.location).filter((p) => p.job_id !== job.job_id);
+      const projection = projectJobPhase(job);
       const lines = [
         renderMissionBrief(job),
+        `phase: ${projection.phase} · waiting on ${projection.actor} · rev ${projection.revision} · latest evidence: ${projection.latest_evidence}${projection.gate_id ? ` · gate ${projection.gate_id.slice(0, 8)} (${projection.dependency_key})` : ""}`,
         `supervising: ${!detachedMissionRefusal(rt, ctx, "render") ? "this session's current mission" : "NOT this session's mission (parked; do not continue it from here)"}`,
         `ledger: ${rt.location.dir} (${rt.location.source})`,
         ...(parkedHistory.length ? [`parked history: ${parkedHistory.map((p) => `${p.job_id} (${p.status})`).join(", ")}`] : []),
@@ -1955,19 +1990,40 @@ function strArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && v.trim().length > 0) : [];
 }
 
-function parseChecks(value: unknown): { name: string; status: "pass" | "fail" | "skip"; detail?: string; accepts?: number[] }[] | undefined {
+type ParsedCheck = {
+  name: string;
+  status: "pass" | "fail" | "skip" | "pending";
+  detail?: string;
+  accepts?: number[];
+  rev?: string;
+  dirty?: boolean;
+  observed_by?: "machine" | "model";
+};
+
+function parseChecks(value: unknown): ParsedCheck[] | undefined {
   if (!Array.isArray(value)) return undefined;
-  const out: { name: string; status: "pass" | "fail" | "skip"; detail?: string; accepts?: number[] }[] = [];
+  const out: ParsedCheck[] = [];
   for (const item of value) {
     const rec = item as Record<string, unknown>;
     const name = typeof rec?.name === "string" ? rec.name : "";
     if (!name) continue;
-    const raw = String(rec.status ?? "pass").toLowerCase();
-    const status: "pass" | "fail" | "skip" = raw.startsWith("f") ? "fail" : raw.startsWith("s") ? "skip" : "pass";
+    // Shared with the ledger schema on purpose: the duplicated shortcut here was
+    // how "pending" became a pass and "success" became a skip.
+    const status = coerceCheckStatus(rec.status);
     const accepts = Array.isArray(rec.accepts)
       ? [...new Set(rec.accepts.filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1))].slice(0, 32)
       : undefined;
-    out.push({ name, status, detail: typeof rec.detail === "string" ? rec.detail : undefined, accepts });
+    const rev = typeof rec.rev === "string" && /^[0-9a-f]{7,40}$/i.test(rec.rev) ? rec.rev.toLowerCase() : undefined;
+    const observedBy = rec.observed_by === "machine" || rec.observed_by === "model" ? rec.observed_by : undefined;
+    out.push({
+      name,
+      status,
+      detail: typeof rec.detail === "string" ? rec.detail : undefined,
+      accepts,
+      rev,
+      dirty: typeof rec.dirty === "boolean" ? rec.dirty : undefined,
+      observed_by: observedBy,
+    });
   }
   return out.length ? out : undefined;
 }
