@@ -41,10 +41,28 @@ wire, and the honest failure is a parse error, not silent wrong-job behaviour.
 
 1. Stop Pi.
 2. Restore the preserved directory: `<install>.rollback-<date>` back to `<install>`.
-3. Restart and verify. The ledger needs no rollback: new fields are optional and
-   an older Studio build ignores `bridge` / `approval_consumed_at` rather than
-   failing on them. If a newer schema version were ever written, older builds
-   refuse the record instead of guessing — that is the intended fail-closed path.
+3. Restart and verify.
+
+### Rollback data consequence (verified against the 633f4be source, not assumed)
+
+`normalizeJob` in 633f4be constructs the job from an explicit field list, so an
+older build does **not** merely ignore the new fields: it **drops them on the
+next write**. Verified by reading `633f4be:src/schema.ts`, and by round-tripping
+a job carrying both fields through the current build (they survive here).
+
+What that means if you roll back after this branch has been used:
+
+- `bridge` is lost permanently on the first mutation under the old build. The
+  mission keeps its evidence and gate, but the cross-component binding must be
+  re-established with `bindGate` after re-installing.
+- `approval_consumed_at` is lost too, so a consumed approval could be replayed
+  after a rollback. Treat rollback after any approval has been consumed as a
+  decision that needs re-authorisation rather than a routine undo; re-verify the
+  approval state before trusting the gate again.
+
+Schema version stays 3, so a *newer* build reading an old record is fine. The
+asymmetry is only old-reads-new. That is the one-way door in this plan and it is
+called out here rather than discovered later.
 
 Rollback triggers, any one of them:
 - `studio_status` fails to load an existing ledger, or reports a parse error.
