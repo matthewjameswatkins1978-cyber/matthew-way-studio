@@ -200,8 +200,8 @@ test("projection names the real next actor, not a false completion", () => {
     checks: [{ name: "npm test", status: "pass", accepts: [1, 2] }],
   });
   const releaseReady = projectJobPhase(waiting(covered, { requested_review: "approval", dependency_key: "release-approval" }));
-  assert.equal(releaseReady.phase, "ready-to-release");
-  assert.equal(releaseReady.actor, "release operator");
+  assert.equal(releaseReady.phase, "review-ready", "passing checks do not grant release approval");
+  assert.equal(releaseReady.actor, "reviewer reviewer-1");
   assert.equal(releaseReady.revision, HEAD.slice(0, 10));
   assert.equal(releaseReady.latest_evidence, "npm test");
 });

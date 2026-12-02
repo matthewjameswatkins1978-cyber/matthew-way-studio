@@ -30,7 +30,7 @@ test("only a completed success is a pass", () => {
 
 test("a run that has not completed is pending, whatever it is called", () => {
   for (const status of ["queued", "in_progress", "requested", "waiting", "pending", "PENDING", ""]) {
-    assert.equal(ciOutcome(status, "success"), status === "" ? "pass" : "pending", `status ${status || "(empty)"}`);
+    assert.equal(ciOutcome(status, "success"), "pending", `status ${status || "(empty)"}`);
   }
 });
 

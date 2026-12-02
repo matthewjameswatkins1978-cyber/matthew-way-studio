@@ -106,12 +106,11 @@ export function projectJobPhase(job: JobState): JobProjection {
     return { phase: "awaiting-owner", actor: "human", ...base };
   }
   if (job.status === "WAITING_REVIEW" && job.review_wait) {
-    const covered = coveredAcceptance(job);
-    const allCovered = job.acceptance.length > 0 && job.acceptance.every((_, i) => covered.has(i + 1));
-    const readyToRelease = job.review_wait.requested_review === "approval" && allCovered;
+    // A request for approval is not approval. Studio has no independently
+    // verified release receipt, so it must not project release authority here.
     return {
-      phase: readyToRelease ? "ready-to-release" : "review-ready",
-      actor: readyToRelease ? "release operator" : `reviewer ${job.review_wait.worker_session_id}`,
+      phase: "review-ready",
+      actor: `reviewer ${job.review_wait.worker_session_id}`,
       gate_id: job.review_gate?.gate_id,
       dependency_key: job.review_gate?.dependency_key ?? "review",
       ...base,

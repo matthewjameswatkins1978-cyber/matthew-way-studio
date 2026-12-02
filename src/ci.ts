@@ -30,7 +30,7 @@ export type CiRunner = (cmd: string, args: string[], cwd: string, timeoutMs: num
 export function ciOutcome(status: unknown, conclusion: unknown): CiOutcome {
   const s = String(status ?? "").toLowerCase().trim();
   const c = String(conclusion ?? "").toLowerCase().trim();
-  if (s !== "" && s !== "completed") return "pending";
+  if (s !== "completed") return "pending";
   if (c === "success") return "pass";
   if (c === "failure" || c === "timed_out" || c === "startup_failure" || c === "action_required") return "fail";
   if (c === "neutral" || c === "skipped" || c === "stale" || c === "cancelled" || c === "canceled") return "skip";
